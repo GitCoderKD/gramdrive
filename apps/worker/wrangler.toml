@@ -1,0 +1,21 @@
+name = "gramdrive-worker"
+main = "src/index.ts"
+compatibility_date = "2025-01-15"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+APP_NAME = "GramDrive"
+CORS_ORIGIN = "*"
+
+# Create your free D1 database with:
+#   npx wrangler d1 create gramdrive-db
+# Then paste the database_id below and run:
+#   pnpm --filter @gramdrive/worker db:init:remote
+[[d1_databases]]
+binding = "DB"
+database_name = "gramdrive-db"
+database_id = "40dbe9d1-2dd9-43dd-ba44-d18cb1b2b8ca"
+
+# Optional secrets (set via `wrangler secret put`):
+#   TELEGRAM_BOT_TOKEN  - Enables direct Bot API streaming for shared files <= 20 MB
+#   OWNER_API_SECRET    - Optional bearer token protecting /api/sync and POST /api/shares

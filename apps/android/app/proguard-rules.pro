@@ -1,0 +1,3 @@
+-keep class org.drinkless.tdlib.** { *; }
+-keepattributes *Annotation*
+-keepclassmembers class kotlinx.serialization.** { *; }

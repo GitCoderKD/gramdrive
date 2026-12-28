@@ -1,0 +1,18 @@
+{
+  "name": "gramdrive",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Google Drive clone (Web + Android) using Telegram as an unlimited file server, styled with Material 3 Expressive and deployable free on Cloudflare.",
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @gramdrive/web dev",
+    "dev:worker": "pnpm --filter @gramdrive/worker dev",
+    "build": "pnpm --filter @gramdrive/core build && pnpm --filter @gramdrive/web build && pnpm --filter @gramdrive/worker build",
+    "test": "pnpm --filter @gramdrive/core test",
+    "typecheck": "pnpm --filter @gramdrive/core typecheck && pnpm --filter @gramdrive/web typecheck && pnpm --filter @gramdrive/worker typecheck"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "packageManager": "pnpm@10.0.0"
+}

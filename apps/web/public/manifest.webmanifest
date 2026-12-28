@@ -1,0 +1,18 @@
+{
+  "name": "GramDrive — Telegram Cloud Drive",
+  "short_name": "GramDrive",
+  "description": "A Material 3 Google Drive clone powered by Telegram as an unlimited cloud file server.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafd",
+  "theme_color": "#0b57d0",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
