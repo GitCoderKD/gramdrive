@@ -10,7 +10,7 @@ materialIcons = "1.7.6"
 coroutines = "1.9.0"
 serializationJson = "1.7.3"
 datastore = "1.1.1"
-tdlib = "1.8.45"
+tdlib = "1.8.56"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
