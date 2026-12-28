@@ -166,18 +166,117 @@ export async function disconnectTelegram(): Promise<void> {
 
 export interface AuthStartResult {
   phoneCodeHash: string;
+  isCodeViaApp: boolean;
+  normalizedPhone: string;
+}
+
+/** Strips spaces, dashes, and parentheses while preserving leading '+'. */
+export function normalizePhoneNumber(raw: string): string {
+  const trimmed = raw.trim();
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/\D/g, '');
+  return hasPlus ? `+${digits}` : `+${digits}`;
+}
+
+/** Browser-safe base64url encoder (avoids Buffer polyfill quirks). */
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** Translates common Telegram MTProto auth errors into clear actionable advice. */
+export function formatTelegramAuthError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.includes('API_ID_INVALID')) {
+    return 'Invalid api_id or api_hash. Double-check the values copied from my.telegram.org → API development tools.';
+  }
+  if (msg.includes('PHONE_NUMBER_INVALID')) {
+    return 'Invalid phone number. Include your country code (e.g. +919876543210 or +15550192834).';
+  }
+  if (msg.includes('PHONE_NUMBER_FLOOD') || msg.includes('FLOOD_WAIT')) {
+    return `Telegram temporarily rate-limited code requests (${msg}). Try QR Code login instead — it bypasses OTP limits!`;
+  }
+  if (msg.includes('SEND_CODE_UNAVAILABLE')) {
+    return 'SMS/code delivery is currently unavailable for this app/number. Use QR Code login instead.';
+  }
+  if (msg.includes('PHONE_CODE_INVALID')) {
+    return 'That login code is incorrect. Check the latest message from "Telegram" inside your app.';
+  }
+  if (msg.includes('PHONE_CODE_EXPIRED')) {
+    return 'That login code expired. Go back and request a new code, or use QR Code login.';
+  }
+  return msg;
+}
+
+async function finalizeAuthenticatedClient(
+  client: TelegramClient,
+  apiId: number,
+  apiHash: string,
+  phone = '',
+): Promise<{ userName: string; userHandle: string; sessionString: string }> {
+  const me = await client.getMe();
+  const sessionString = String(client.session.save() ?? '');
+  const userName = [me.firstName, me.lastName].filter(Boolean).join(' ') || 'Telegram User';
+  const userHandle = me.username ? `@${me.username}` : (me.phone ? `+${me.phone}` : phone);
+
+  activeClient = client;
+  pendingAuthClient = null;
+
+  await db.credentials.put({
+    id: 1,
+    apiId,
+    apiHash,
+    sessionString,
+    userName,
+    userHandle,
+    phone: me.phone ? `+${me.phone}` : phone,
+    mode: 'telegram',
+    updatedAt: Date.now(),
+  });
+
+  return { userName, userHandle, sessionString };
 }
 
 export async function startPhoneLogin(
   apiId: number,
   apiHash: string,
   phoneNumber: string,
+  forceSMS = false,
 ): Promise<AuthStartResult> {
   await disconnectTelegram();
+  const normalizedPhone = normalizePhoneNumber(phoneNumber);
   const client = await connectTelegramWithSession(apiId, apiHash);
   pendingAuthClient = client;
-  const res = await client.sendCode({ apiId, apiHash }, phoneNumber);
-  return { phoneCodeHash: res.phoneCodeHash };
+  const res = await client.sendCode({ apiId, apiHash }, normalizedPhone, forceSMS);
+  return {
+    phoneCodeHash: res.phoneCodeHash,
+    isCodeViaApp: Boolean(res.isCodeViaApp),
+    normalizedPhone,
+  };
+}
+
+export async function resendPhoneCodeSms(
+  phoneNumber: string,
+  phoneCodeHash: string,
+): Promise<{ phoneCodeHash: string; isCodeViaApp: boolean }> {
+  if (!pendingAuthClient) {
+    throw new Error('Session expired — please request the login code again.');
+  }
+  const normalizedPhone = normalizePhoneNumber(phoneNumber);
+  const res = await pendingAuthClient.invoke(
+    new Api.auth.ResendCode({
+      phoneNumber: normalizedPhone,
+      phoneCodeHash,
+    }),
+  );
+  if (res instanceof Api.auth.SentCodeSuccess) {
+    throw new Error('ALREADY_LOGGED_IN');
+  }
+  return {
+    phoneCodeHash: res.phoneCodeHash,
+    isCodeViaApp: res.type instanceof Api.auth.SentCodeTypeApp,
+  };
 }
 
 export async function completePhoneLogin(
@@ -188,13 +287,14 @@ export async function completePhoneLogin(
   code: string,
   password?: string,
 ): Promise<{ userName: string; userHandle: string; sessionString: string }> {
+  const normalizedPhone = normalizePhoneNumber(phoneNumber);
   const client = pendingAuthClient ?? (await connectTelegramWithSession(apiId, apiHash));
   pendingAuthClient = client;
 
   try {
     await client.invoke(
       new Api.auth.SignIn({
-        phoneNumber,
+        phoneNumber: normalizedPhone,
         phoneCodeHash,
         phoneCode: code.trim(),
       }),
@@ -219,27 +319,152 @@ export async function completePhoneLogin(
     }
   }
 
-  const me = await client.getMe();
-  const sessionString = String(client.session.save() ?? '');
-  const userName = [me.firstName, me.lastName].filter(Boolean).join(' ') || 'Telegram User';
-  const userHandle = me.username ? `@${me.username}` : phoneNumber;
+  return finalizeAuthenticatedClient(client, apiId, apiHash, normalizedPhone);
+}
 
-  activeClient = client;
-  pendingAuthClient = null;
+/**
+ * Clean abortable QR code login using Telegram's official auth.ExportLoginToken.
+ * Avoids OTP/SMS delivery restrictions completely — scan from Telegram Settings → Devices.
+ */
+export async function startQrLogin(
+  apiId: number,
+  apiHash: string,
+  signal: AbortSignal,
+  onQrUrl: (url: string, expiresAtMs: number) => void,
+  onNeedsPassword: (submit: (pwd: string) => void) => void,
+): Promise<{ userName: string; userHandle: string; sessionString: string }> {
+  await disconnectTelegram();
+  const client = await connectTelegramWithSession(apiId, apiHash);
+  pendingAuthClient = client;
 
-  await db.credentials.put({
-    id: 1,
-    apiId,
-    apiHash,
-    sessionString,
-    userName,
-    userHandle,
-    phone: phoneNumber,
-    mode: 'telegram',
-    updatedAt: Date.now(),
+  const cleanup = () => {
+    if (pendingAuthClient === client && activeClient !== client) {
+      client.disconnect().catch(() => {});
+      pendingAuthClient = null;
+    }
+  };
+  signal.addEventListener('abort', cleanup, { once: true });
+
+  try {
+    let tokenScanned = false;
+    const onUpdate = (update: Api.TypeUpdate) => {
+      if (update instanceof Api.UpdateLoginToken) {
+        tokenScanned = true;
+      }
+    };
+    client.addEventHandler(onUpdate);
+
+    let loginResult: Api.auth.TypeLoginToken | null = null;
+
+    while (!signal.aborted) {
+      const res = await client.invoke(
+        new Api.auth.ExportLoginToken({
+          apiId: Number(apiId),
+          apiHash,
+          exceptIds: [],
+        }),
+      );
+
+      if (res instanceof Api.auth.LoginTokenSuccess || res instanceof Api.auth.LoginTokenMigrateTo) {
+        loginResult = res;
+        break;
+      }
+
+      if (res instanceof Api.auth.LoginToken) {
+        const b64 = toBase64Url(new Uint8Array(res.token));
+        onQrUrl(`tg://login?token=${b64}`, res.expires * 1000);
+
+        // Poll quickly after a short pause so both UpdateLoginToken and polling detect approval promptly
+        const refreshDeadline = Math.min(res.expires * 1000 - 2000, Date.now() + 25_000);
+        while (!signal.aborted && !tokenScanned && Date.now() < refreshDeadline) {
+          await new Promise((r) => setTimeout(r, 1500));
+          if (signal.aborted || tokenScanned) break;
+          const check = await client.invoke(
+            new Api.auth.ExportLoginToken({
+              apiId: Number(apiId),
+              apiHash,
+              exceptIds: [],
+            }),
+          );
+          if (
+            check instanceof Api.auth.LoginTokenSuccess ||
+            check instanceof Api.auth.LoginTokenMigrateTo
+          ) {
+            loginResult = check;
+            break;
+          }
+        }
+        if (loginResult) break;
+        if (tokenScanned) {
+          const finalCheck = await client.invoke(
+            new Api.auth.ExportLoginToken({
+              apiId: Number(apiId),
+              apiHash,
+              exceptIds: [],
+            }),
+          );
+          loginResult = finalCheck;
+          break;
+        }
+      }
+    }
+
+    if (signal.aborted || !loginResult) {
+      throw new Error('QR_CANCELLED');
+    }
+
+    if (loginResult instanceof Api.auth.LoginTokenMigrateTo) {
+      await (client as unknown as { _switchDC: (dc: number) => Promise<void> })._switchDC(
+        loginResult.dcId,
+      );
+      try {
+        await client.invoke(
+          new Api.auth.ImportLoginToken({
+            token: loginResult.token,
+          }),
+        );
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('SESSION_PASSWORD_NEEDED')) {
+          await promptAndSubmit2fa(client, apiId, apiHash, onNeedsPassword);
+        } else {
+          throw err;
+        }
+      }
+    } else if (!(loginResult instanceof Api.auth.LoginTokenSuccess)) {
+      throw new Error('Unexpected QR login response from Telegram.');
+    }
+
+    return await finalizeAuthenticatedClient(client, apiId, apiHash);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('SESSION_PASSWORD_NEEDED')) {
+      await promptAndSubmit2fa(client, apiId, apiHash, onNeedsPassword);
+      return await finalizeAuthenticatedClient(client, apiId, apiHash);
+    }
+    cleanup();
+    throw err;
+  }
+}
+
+async function promptAndSubmit2fa(
+  client: TelegramClient,
+  apiId: number,
+  apiHash: string,
+  onNeedsPassword: (submit: (pwd: string) => void) => void,
+): Promise<void> {
+  const password = await new Promise<string>((resolve) => {
+    onNeedsPassword(resolve);
   });
-
-  return { userName, userHandle, sessionString };
+  await client.signInWithPassword(
+    { apiId, apiHash },
+    {
+      password: async () => password,
+      onError: (e) => {
+        throw e;
+      },
+    },
+  );
 }
 
 export async function listStorageChannels(): Promise<StorageChannelInfo[]> {

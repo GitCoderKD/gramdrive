@@ -1,13 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   CheckCircle2,
   Cloud,
+  ExternalLink,
   KeyRound,
   Lock,
   Palette,
+  QrCode,
   RefreshCw,
   Send,
   ShieldCheck,
+  Smartphone,
   X,
 } from 'lucide-react';
 import {
@@ -20,8 +24,12 @@ import {
 import {
   completePhoneLogin,
   ensureStorageChannel,
+  formatTelegramAuthError,
   listStorageChannels,
+  normalizePhoneNumber,
+  resendPhoneCodeSms,
   startPhoneLogin,
+  startQrLogin,
 } from '../lib/telegramClient';
 
 export type AccentTheme = 'blue' | 'teal' | 'violet' | 'emerald' | 'rose' | 'amber';
@@ -86,16 +94,23 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
   const [tab, setTab] = useState(initialTab);
 
   // Telegram auth state
-  const [apiId, setApiId] = useState('');
-  const [apiHash, setApiHash] = useState('');
+  const [authMethod, setAuthMethod] = useState<'qr' | 'phone'>('qr');
+  const [apiId, setApiId] = useState(() => localStorage.getItem('gd_last_api_id') || '');
+  const [apiHash, setApiHash] = useState(() => localStorage.getItem('gd_last_api_hash') || '');
   const [phone, setPhone] = useState('');
   const [code, setCode] = useState('');
   const [password2fa, setPassword2fa] = useState('');
   const [phoneCodeHash, setPhoneCodeHash] = useState('');
+  const [codeViaApp, setCodeViaApp] = useState<boolean | null>(null);
   const [step, setStep] = useState<'creds' | 'code' | '2fa'>('creds');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
   const [channels, setChannels] = useState<StorageChannelInfo[]>([]);
+  const [qrUrl, setQrUrl] = useState('');
+  const [qrImage, setQrImage] = useState('');
+  const [qrWaiting2fa, setQrWaiting2fa] = useState(false);
+  const qrAbortRef = useRef<AbortController | null>(null);
+  const qr2faSubmitRef = useRef<((pwd: string) => void) | null>(null);
 
   // Encryption state
   const [passphrase, setPassphrase] = useState('');
@@ -108,21 +123,108 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
   const [cfToken, setCfToken] = useState(ownerToken);
   const [cfStatus, setCfStatus] = useState('');
 
-  const handleSendCode = async () => {
+  useEffect(() => {
+    return () => {
+      qrAbortRef.current?.abort();
+    };
+  }, []);
+
+  const persistApiInputs = (id: string, hash: string) => {
+    localStorage.setItem('gd_last_api_id', id.trim());
+    localStorage.setItem('gd_last_api_hash', hash.trim());
+  };
+
+  const stopQrLogin = () => {
+    qrAbortRef.current?.abort();
+    qrAbortRef.current = null;
+    setQrUrl('');
+    setQrImage('');
+    setQrWaiting2fa(false);
+    qr2faSubmitRef.current = null;
+  };
+
+  const handleStartQr = async () => {
+    setAuthError('');
+    const numId = Number(apiId.trim());
+    if (!Number.isInteger(numId) || numId <= 0 || !apiHash.trim()) {
+      setAuthError('Enter a valid numeric api_id and api_hash from my.telegram.org first.');
+      return;
+    }
+    persistApiInputs(apiId, apiHash);
+    stopQrLogin();
+    const controller = new AbortController();
+    qrAbortRef.current = controller;
+    setAuthBusy(true);
+    try {
+      const res = await startQrLogin(
+        numId,
+        apiHash.trim(),
+        controller.signal,
+        async (url) => {
+          setQrUrl(url);
+          const dataUrl = await QRCode.toDataURL(url, { width: 220, margin: 1 });
+          setQrImage(dataUrl);
+        },
+        (submit) => {
+          setQrWaiting2fa(true);
+          qr2faSubmitRef.current = submit;
+        },
+      );
+      const ch = await ensureStorageChannel();
+      await onConnected(ch, res.userName, res.userHandle);
+      onToast(`Connected as ${res.userName}!`);
+      stopQrLogin();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg !== 'QR_CANCELLED') {
+        setAuthError(formatTelegramAuthError(e));
+      }
+      setQrUrl('');
+      setQrImage('');
+      setQrWaiting2fa(false);
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSendCode = async (forceSMS = false) => {
     setAuthError('');
     const numId = Number(apiId.trim());
     if (!Number.isInteger(numId) || numId <= 0 || !apiHash.trim() || !phone.trim()) {
       setAuthError('Enter a valid numeric api_id, api_hash, and phone number (with country code).');
       return;
     }
+    persistApiInputs(apiId, apiHash);
+    stopQrLogin();
     setAuthBusy(true);
     try {
-      const res = await startPhoneLogin(numId, apiHash.trim(), phone.trim());
+      const res = await startPhoneLogin(numId, apiHash.trim(), phone.trim(), forceSMS);
+      setPhone(res.normalizedPhone);
       setPhoneCodeHash(res.phoneCodeHash);
+      setCodeViaApp(res.isCodeViaApp);
       setStep('code');
-      onToast('Verification code sent to your Telegram app.');
+      onToast(
+        res.isCodeViaApp
+          ? 'Code sent inside your Telegram app (check chat from "Telegram").'
+          : 'Verification code sent via SMS.',
+      );
     } catch (e) {
-      setAuthError(e instanceof Error ? e.message : String(e));
+      setAuthError(formatTelegramAuthError(e));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleResendSms = async () => {
+    setAuthError('');
+    setAuthBusy(true);
+    try {
+      const res = await resendPhoneCodeSms(phone, phoneCodeHash);
+      setPhoneCodeHash(res.phoneCodeHash);
+      setCodeViaApp(res.isCodeViaApp);
+      onToast(res.isCodeViaApp ? 'Resent code to your Telegram app.' : 'Code resent via SMS!');
+    } catch (e) {
+      setAuthError(formatTelegramAuthError(e));
     } finally {
       setAuthBusy(false);
     }
@@ -135,7 +237,7 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
       const res = await completePhoneLogin(
         Number(apiId.trim()),
         apiHash.trim(),
-        phone.trim(),
+        normalizePhoneNumber(phone),
         phoneCodeHash,
         code.trim(),
         step === '2fa' ? password2fa : undefined,
@@ -149,7 +251,7 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
         setStep('2fa');
         setAuthError('Two-step verification enabled — enter your Telegram cloud password.');
       } else {
-        setAuthError(msg);
+        setAuthError(formatTelegramAuthError(e));
       }
     } finally {
       setAuthBusy(false);
@@ -340,30 +442,138 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                     </div>
                   )}
 
-                  {step === 'creds' && (
-                    <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 12 }}>
-                        <div className="md-field">
-                          <label className="md-label">api_id</label>
-                          <input className="md-input" placeholder="12345678" value={apiId} onChange={(e) => setApiId(e.target.value)} />
-                        </div>
-                        <div className="md-field">
-                          <label className="md-label">api_hash</label>
-                          <input className="md-input" placeholder="0123456789abcdef..." value={apiHash} onChange={(e) => setApiHash(e.target.value)} />
-                        </div>
+                  {/* Method Switcher: QR Code (recommended — bypasses OTP issues) vs Phone OTP */}
+                  <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+                    <button
+                      type="button"
+                      className={`md-btn md-btn-sm ${authMethod === 'qr' ? 'md-btn-tonal' : 'md-btn-outlined'}`}
+                      onClick={() => {
+                        setAuthMethod('qr');
+                        setAuthError('');
+                      }}
+                    >
+                      <QrCode size={15} /> QR Code (Recommended)
+                    </button>
+                    <button
+                      type="button"
+                      className={`md-btn md-btn-sm ${authMethod === 'phone' ? 'md-btn-tonal' : 'md-btn-outlined'}`}
+                      onClick={() => {
+                        stopQrLogin();
+                        setAuthMethod('phone');
+                        setAuthError('');
+                      }}
+                    >
+                      <Smartphone size={15} /> Phone OTP
+                    </button>
+                  </div>
+
+                  {(authMethod === 'qr' || step === 'creds') && (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 12 }}>
+                      <div className="md-field">
+                        <label className="md-label">api_id</label>
+                        <input className="md-input" placeholder="12345678" value={apiId} onChange={(e) => setApiId(e.target.value)} />
                       </div>
                       <div className="md-field">
-                        <label className="md-label">Phone number (international format)</label>
-                        <input className="md-input" placeholder="+1 555 019 2834" value={phone} onChange={(e) => setPhone(e.target.value)} />
+                        <label className="md-label">api_hash</label>
+                        <input className="md-input" placeholder="0123456789abcdef..." value={apiHash} onChange={(e) => setApiHash(e.target.value)} />
                       </div>
-                      <button className="md-btn md-btn-filled" onClick={handleSendCode} disabled={authBusy}>
+                    </div>
+                  )}
+
+                  {authMethod === 'qr' && (
+                    <div style={{ marginTop: 4 }}>
+                      {qrWaiting2fa ? (
+                        <>
+                          <div className="md-field">
+                            <label className="md-label">Two-step verification password</label>
+                            <input
+                              type="password"
+                              className="md-input"
+                              placeholder="Enter your Telegram cloud password"
+                              value={password2fa}
+                              onChange={(e) => setPassword2fa(e.target.value)}
+                            />
+                          </div>
+                          <button
+                            className="md-btn md-btn-filled"
+                            onClick={() => qr2faSubmitRef.current?.(password2fa)}
+                          >
+                            Unlock &amp; Finish Sign-In
+                          </button>
+                        </>
+                      ) : qrImage ? (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                            gap: 12,
+                            padding: 18,
+                            borderRadius: 16,
+                            background: 'var(--md-surface-container-low)',
+                            textAlign: 'center',
+                          }}
+                        >
+                          <img
+                            src={qrImage}
+                            alt="Telegram login QR code"
+                            style={{ width: 200, height: 200, borderRadius: 12, background: '#fff', padding: 8 }}
+                          />
+                          <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                            Open <strong>Telegram</strong> on your phone → <strong>Settings → Devices → Link Desktop Device</strong> and scan this code.
+                            <div className="md-hint" style={{ marginTop: 4 }}>Waiting for confirmation (auto-refreshes every 25s)…</div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                            <a href={qrUrl} className="md-btn md-btn-tonal md-btn-sm">
+                              <ExternalLink size={14} /> Open in Telegram App
+                            </a>
+                            <button className="md-btn md-btn-text md-btn-sm" onClick={stopQrLogin}>
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="md-hint" style={{ marginBottom: 12 }}>
+                            No OTP or SMS needed — works even when Telegram delays login codes for web apps.
+                          </div>
+                          <button className="md-btn md-btn-filled" onClick={handleStartQr} disabled={authBusy}>
+                            <QrCode size={15} /> {authBusy ? 'Generating QR…' : 'Show QR Login Code'}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {authMethod === 'phone' && step === 'creds' && (
+                    <>
+                      <div className="md-field">
+                        <label className="md-label">Phone number (international format)</label>
+                        <input className="md-input" placeholder="+919876543210" value={phone} onChange={(e) => setPhone(e.target.value)} />
+                      </div>
+                      <button className="md-btn md-btn-filled" onClick={() => handleSendCode(false)} disabled={authBusy}>
                         <Send size={15} /> {authBusy ? 'Connecting…' : 'Send login code'}
                       </button>
                     </>
                   )}
 
-                  {(step === 'code' || step === '2fa') && (
+                  {authMethod === 'phone' && (step === 'code' || step === '2fa') && (
                     <>
+                      <div
+                        style={{
+                          background: 'var(--md-primary-container)',
+                          color: 'var(--md-on-primary-container)',
+                          padding: '10px 14px',
+                          borderRadius: 12,
+                          fontSize: 12.5,
+                          lineHeight: 1.5,
+                          marginBottom: 12,
+                        }}
+                      >
+                        {codeViaApp
+                          ? 'Telegram sent your login code as an in-app message (NOT SMS) — open your Telegram app and check the official "Telegram" chat.'
+                          : 'Telegram sent your login code via SMS to ' + phone + '.'}
+                      </div>
                       <div className="md-field">
                         <label className="md-label">Telegram login code</label>
                         <input className="md-input" placeholder="12345" value={code} onChange={(e) => setCode(e.target.value)} />
@@ -374,8 +584,11 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                           <input type="password" className="md-input" value={password2fa} onChange={(e) => setPassword2fa(e.target.value)} />
                         </div>
                       )}
-                      <div style={{ display: 'flex', gap: 8 }}>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                         <button className="md-btn md-btn-text" onClick={() => setStep('creds')}>Back</button>
+                        <button className="md-btn md-btn-outlined md-btn-sm" onClick={handleResendSms} disabled={authBusy}>
+                          Resend code (SMS)
+                        </button>
                         <button className="md-btn md-btn-filled" onClick={handleCompleteLogin} disabled={authBusy}>
                           {authBusy ? 'Signing in…' : 'Sign in & create TeleDrive channel'}
                         </button>
