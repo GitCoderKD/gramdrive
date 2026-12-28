@@ -165,8 +165,9 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
           const dataUrl = await QRCode.toDataURL(url, { width: 220, margin: 1 });
           setQrImage(dataUrl);
         },
-        (submit) => {
+        (submit, error) => {
           setQrWaiting2fa(true);
+          setAuthError(error || '');
           qr2faSubmitRef.current = submit;
         },
       );
@@ -483,10 +484,17 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                   {authMethod === 'qr' && (
                     <div style={{ marginTop: 4 }}>
                       {qrWaiting2fa ? (
-                        <>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            setAuthError('');
+                            qr2faSubmitRef.current?.(password2fa);
+                          }}
+                        >
                           <div className="md-field">
                             <label className="md-label">Two-step verification password</label>
                             <input
+                              autoFocus
                               type="password"
                               className="md-input"
                               placeholder="Enter your Telegram cloud password"
@@ -494,13 +502,10 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                               onChange={(e) => setPassword2fa(e.target.value)}
                             />
                           </div>
-                          <button
-                            className="md-btn md-btn-filled"
-                            onClick={() => qr2faSubmitRef.current?.(password2fa)}
-                          >
+                          <button type="submit" className="md-btn md-btn-filled" disabled={!password2fa}>
                             Unlock &amp; Finish Sign-In
                           </button>
-                        </>
+                        </form>
                       ) : qrImage ? (
                         <div
                           style={{
