@@ -102,6 +102,8 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
                     {item.status === 'completed' && `${formatBytes(item.totalBytes)} · Done`}
                     {item.status === 'active' &&
                       `${formatBytes(item.transferredBytes)} / ${formatBytes(item.totalBytes)}${
+                        item.speedBps > 0 ? ` · ${formatBytes(item.speedBps)}/s` : ''
+                      }${
                         item.totalParts && item.totalParts > 1
                           ? ` · Part ${item.currentPart}/${item.totalParts}`
                           : ''

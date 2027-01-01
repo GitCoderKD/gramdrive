@@ -22,6 +22,7 @@ import {
   Menu,
   Moon,
   MoreVertical,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -40,6 +41,7 @@ import {
   buildFolderPath,
   bytesToBase64,
   base64ToBytes,
+  classifyFile,
   decryptBytesTde1,
   encryptBytesTde1,
   filterFiles,
@@ -80,7 +82,7 @@ import {
 } from './lib/telegramClient';
 import { FileTypeGlyph, FolderGlyph, GramDriveLogo } from './components/FileIcons';
 import { DetailsPanel } from './components/DetailsPanel';
-import { PreviewModal } from './components/PreviewModal';
+import { PreviewModal, type PreviewProgress } from './components/PreviewModal';
 import { TransferPanel } from './components/TransferPanel';
 import { StorageView } from './components/StorageView';
 import { MoveModal, ShareModal, ShortcutsModal, TextPromptModal } from './components/Modals';
@@ -202,6 +204,14 @@ export default function App() {
   const [previewFile, setPreviewFile] = useState<DriveFile | null>(null);
   const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewProgress, setPreviewProgress] = useState<PreviewProgress | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [mobileNewSheetOpen, setMobileNewSheetOpen] = useState(false);
+  const previewAbortRef = useRef<AbortController | null>(null);
+
+  const isTouchLayout = () =>
+    typeof window !== 'undefined' &&
+    (window.innerWidth <= 780 || window.matchMedia('(pointer: coarse)').matches);
 
   // Drag & Drop
   const [osDragOver, setOsDragOver] = useState(false);
@@ -403,14 +413,21 @@ export default function App() {
 
   // Read file blob (from local cache or Telegram MTProto, decrypting TDE1 if needed)
   const loadFileBlob = useCallback(
-    async (file: DriveFile): Promise<Blob | null> => {
+    async (
+      file: DriveFile,
+      options?: { onProgress?: (info: PreviewProgress) => void; signal?: AbortSignal },
+    ): Promise<Blob | null> => {
       const cached = await db.blobs.get(file.id);
       if (cached) {
         if (cached.encrypted && encryptionKey) {
           const bytes = await decryptBytesTde1(encryptionKey, new Uint8Array(await cached.blob.arrayBuffer()));
-          return new Blob([bytes.slice().buffer as ArrayBuffer], { type: file.mimeType });
+          const mime = file.mimeType && file.mimeType !== 'application/octet-stream' ? file.mimeType : getMimeType(file.name);
+          return new Blob([bytes.slice().buffer as ArrayBuffer], { type: mime });
         }
-        return cached.blob;
+        const mime = file.mimeType && file.mimeType !== 'application/octet-stream' ? file.mimeType : getMimeType(file.name);
+        return cached.blob.type && cached.blob.type !== 'application/octet-stream'
+          ? cached.blob
+          : new Blob([cached.blob], { type: mime });
       }
 
       if (mode === 'telegram' && activeChannel && file.parts.some((p) => p.telegramMessageId)) {
@@ -419,8 +436,16 @@ export default function App() {
           file,
           encryptionKey,
           decryptBytesTde1,
+          options,
         );
-        await db.blobs.put({ id: file.id, blob, encrypted: false, updatedAt: Date.now() });
+        // Safely cache files <= 150 MB so replaying / re-opening is instant
+        if (blob.size <= 150 * 1024 * 1024) {
+          try {
+            await db.blobs.put({ id: file.id, blob, encrypted: false, updatedAt: Date.now() });
+          } catch {
+            // IndexedDB quota full — ignore cleanly without breaking playback
+          }
+        }
         return blob;
       }
       return null;
@@ -640,7 +665,10 @@ export default function App() {
             name: uniqueName,
             folderId: targetFolderId,
             folderPath: targetPath,
-            mimeType: raw.type || getMimeType(uniqueName),
+            mimeType:
+              raw.type && raw.type !== 'application/octet-stream'
+                ? raw.type
+                : getMimeType(uniqueName),
             sizeBytes: raw.size,
             hidden: false,
             archived: false,
@@ -656,21 +684,39 @@ export default function App() {
           };
 
           if (mode === 'telegram' && activeChannel) {
+            const uploadStart = performance.now();
             meta = await uploadFileToTelegram(
               activeChannel,
               meta,
               raw,
               encryptionKey,
               (transferred, total, partIndex, partCount) => {
+                const elapsed = Math.max(0.05, (performance.now() - uploadStart) / 1000);
                 setTransfers((prev) =>
                   prev.map((t) =>
                     t.id === transferId
-                      ? { ...t, transferredBytes: transferred, totalBytes: total, currentPart: partIndex, totalParts: partCount }
+                      ? {
+                          ...t,
+                          transferredBytes: transferred,
+                          totalBytes: total,
+                          currentPart: partIndex,
+                          totalParts: partCount,
+                          speedBps: transferred / elapsed,
+                        }
                       : t,
                   ),
                 );
               },
             );
+            // Cache unencrypted uploads <= 150 MB locally so immediate playback/preview is instant!
+            if (!shouldEncrypt && raw.size <= 150 * 1024 * 1024) {
+              try {
+                const typedBlob = new Blob([raw], { type: meta.mimeType });
+                await db.blobs.put({ id: meta.id, blob: typedBlob, encrypted: false, updatedAt: Date.now() });
+              } catch {
+                // Ignore IndexedDB quota errors
+              }
+            }
           } else {
             // Smooth visual progress in local IndexedDB sandbox mode
             await new Promise((r) => setTimeout(r, 140));
@@ -726,20 +772,38 @@ export default function App() {
 
   const openFilePreview = useCallback(
     async (file: DriveFile) => {
+      previewAbortRef.current?.abort();
+      const controller = new AbortController();
+      previewAbortRef.current = controller;
+
       const updated = { ...file, lastOpenedAt: Date.now() };
       await db.files.put(updated);
       setFiles((prev) => prev.map((f) => (f.id === file.id ? updated : f)));
 
       setPreviewFile(updated);
       setPreviewBlob(null);
+      setPreviewError(null);
+      setPreviewProgress(null);
       setPreviewLoading(true);
       try {
-        const blob = await loadFileBlob(updated);
-        setPreviewBlob(blob);
+        const blob = await loadFileBlob(updated, {
+          signal: controller.signal,
+          onProgress: (info) => setPreviewProgress(info),
+        });
+        if (!controller.signal.aborted) {
+          setPreviewBlob(blob);
+        }
       } catch (e) {
-        pushToast(`Could not load file: ${e instanceof Error ? e.message : String(e)}`);
+        if ((e as { name?: string })?.name === 'AbortError' || controller.signal.aborted) {
+          return;
+        }
+        const msg = e instanceof Error ? e.message : String(e);
+        setPreviewError(msg);
+        pushToast(`Could not load file: ${msg}`);
       } finally {
-        setPreviewLoading(false);
+        if (!controller.signal.aborted) {
+          setPreviewLoading(false);
+        }
       }
     },
     [loadFileBlob, pushToast],
@@ -769,9 +833,49 @@ export default function App() {
 
   const handleDownload = useCallback(
     async (file: DriveFile) => {
+      const txId = generateId();
+      setTransfersOpen(true);
+      setTransfersMinimized(false);
+      setTransfers((prev) => [
+        {
+          id: txId,
+          fileName: file.name,
+          kind: 'download',
+          totalBytes: file.sizeBytes,
+          transferredBytes: 0,
+          status: 'active',
+          speedBps: 0,
+          fileId: file.id,
+          startedAt: Date.now(),
+        },
+        ...prev,
+      ]);
+
       try {
-        const blob = await loadFileBlob(file);
+        const blob = await loadFileBlob(file, {
+          onProgress: (info) => {
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === txId
+                  ? {
+                      ...t,
+                      transferredBytes: info.downloadedBytes,
+                      totalBytes: info.totalBytes,
+                      currentPart: info.partIndex,
+                      totalParts: info.partCount,
+                      speedBps: info.speedBps,
+                    }
+                  : t,
+              ),
+            );
+          },
+        });
         if (!blob) {
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.id === txId ? { ...t, status: 'failed', error: 'File unavailable offline' } : t,
+            ),
+          );
           pushToast('File content unavailable offline.');
           return;
         }
@@ -779,11 +883,24 @@ export default function App() {
         const a = document.createElement('a');
         a.href = url;
         a.download = file.name;
+        document.body.appendChild(a);
         a.click();
-        URL.revokeObjectURL(url);
-        pushToast(`Downloading “${file.name}”`);
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.id === txId
+              ? { ...t, status: 'completed', transferredBytes: blob.size, totalBytes: blob.size, finishedAt: Date.now() }
+              : t,
+          ),
+        );
+        pushToast(`Downloaded “${file.name}”`);
       } catch (e) {
-        pushToast(`Download failed: ${e instanceof Error ? e.message : String(e)}`);
+        const msg = e instanceof Error ? e.message : String(e);
+        setTransfers((prev) =>
+          prev.map((t) => (t.id === txId ? { ...t, status: 'failed', error: msg } : t)),
+        );
+        pushToast(`Download failed: ${msg}`);
       }
     },
     [loadFileBlob, pushToast],
@@ -1997,7 +2114,16 @@ export default function App() {
                               moveItems(fileIds, folderIds, fld.id);
                             }
                           }}
-                          onClick={(e) => handleSelectRow('folder', fld.id, e)}
+                          onClick={(e) => {
+                            if (isTouchLayout() && section !== 'trash') {
+                              e.stopPropagation();
+                              setSection('my-drive');
+                              setCurrentFolderId(fld.id);
+                              clearSelection();
+                            } else {
+                              handleSelectRow('folder', fld.id, e);
+                            }
+                          }}
                           onDoubleClick={() => {
                             if (section === 'trash') return;
                             setSection('my-drive');
@@ -2046,7 +2172,14 @@ export default function App() {
                             const fIds = selectedFileIds.has(file.id) ? Array.from(selectedFolderIds) : [];
                             e.dataTransfer.setData('application/x-gramdrive', JSON.stringify({ fileIds: flIds, folderIds: fIds }));
                           }}
-                          onClick={(e) => handleSelectRow('file', file.id, e)}
+                          onClick={(e) => {
+                            if (isTouchLayout()) {
+                              e.stopPropagation();
+                              openFilePreview(file);
+                            } else {
+                              handleSelectRow('file', file.id, e);
+                            }
+                          }}
                           onDoubleClick={() => openFilePreview(file)}
                           onContextMenu={(e) => handleContext('file', file.id, e)}
                         >
@@ -2075,6 +2208,24 @@ export default function App() {
                               <img src={thumbUrls[file.id]} alt={file.name} loading="lazy" />
                             ) : (
                               <FileTypeGlyph mimeType={file.mimeType} fileName={file.name} size={34} boxed />
+                            )}
+                            {classifyFile(file.mimeType, file.name) === 'video' && (
+                              <span
+                                style={{
+                                  position: 'absolute',
+                                  width: 42,
+                                  height: 42,
+                                  borderRadius: '50%',
+                                  background: 'rgba(0,0,0,0.62)',
+                                  display: 'grid',
+                                  placeItems: 'center',
+                                  color: '#fff',
+                                  boxShadow: '0 2px 10px rgba(0,0,0,0.35)',
+                                }}
+                                aria-hidden="true"
+                              >
+                                <Play size={18} fill="#fff" style={{ marginLeft: 2 }} />
+                              </span>
                             )}
                             {file.encrypted && (
                               <span className="gd-thumb-badge" title="AES-256-GCM Encrypted">
@@ -2153,7 +2304,16 @@ export default function App() {
                         moveItems(fileIds, folderIds, fld.id);
                       }
                     }}
-                    onClick={(e) => handleSelectRow('folder', fld.id, e)}
+                    onClick={(e) => {
+                      if (isTouchLayout() && section !== 'trash') {
+                        e.stopPropagation();
+                        setSection('my-drive');
+                        setCurrentFolderId(fld.id);
+                        clearSelection();
+                      } else {
+                        handleSelectRow('folder', fld.id, e);
+                      }
+                    }}
                     onDoubleClick={() => {
                       if (section === 'trash') return;
                       setSection('my-drive');
@@ -2218,7 +2378,14 @@ export default function App() {
                       const fIds = selectedFileIds.has(file.id) ? Array.from(selectedFolderIds) : [];
                       e.dataTransfer.setData('application/x-gramdrive', JSON.stringify({ fileIds: flIds, folderIds: fIds }));
                     }}
-                    onClick={(e) => handleSelectRow('file', file.id, e)}
+                    onClick={(e) => {
+                      if (isTouchLayout()) {
+                        e.stopPropagation();
+                        openFilePreview(file);
+                      } else {
+                        handleSelectRow('file', file.id, e);
+                      }
+                    }}
                     onDoubleClick={() => openFilePreview(file)}
                     onContextMenu={(e) => handleContext('file', file.id, e)}
                   >
@@ -2236,6 +2403,13 @@ export default function App() {
                     <div className="gd-row-meta">{formatBytes(file.sizeBytes)}</div>
                     <div className="gd-row-actions">
                       <div className="gd-row-hover-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          className="gd-icon-btn sm"
+                          title={classifyFile(file.mimeType, file.name) === 'video' ? 'Play video' : 'Preview'}
+                          onClick={() => openFilePreview(file)}
+                        >
+                          <Play size={14} />
+                        </button>
                         <button
                           className="gd-icon-btn sm"
                           title="Share"
@@ -2355,11 +2529,51 @@ export default function App() {
       {/* ================= MOBILE BOTTOM NAV & FAB ================= */}
       <button
         className="gd-mobile-fab"
-        onClick={() => fileInputRef.current?.click()}
-        aria-label="Upload file"
+        onClick={() => setMobileNewSheetOpen(true)}
+        aria-label="Create new"
       >
         <Plus size={24} />
       </button>
+
+      {mobileNewSheetOpen && (
+        <div
+          className="gd-backdrop"
+          style={{ alignItems: 'flex-end', padding: 0 }}
+          onClick={() => setMobileNewSheetOpen(false)}
+        >
+          <div
+            style={{
+              width: '100%',
+              background: 'var(--md-surface)',
+              borderRadius: '24px 24px 0 0',
+              padding: '12px 12px calc(22px + env(safe-area-inset-bottom))',
+              boxShadow: 'var(--md-shadow-3)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ width: 36, height: 4, borderRadius: 999, background: 'var(--md-outline-variant)', margin: '0 auto 14px' }} />
+            <div style={{ fontSize: 16, fontWeight: 600, padding: '0 12px 10px' }}>Create new</div>
+            <button
+              className="gd-menu-item"
+              onClick={() => { setMobileNewSheetOpen(false); setModal({ type: 'new-folder' }); }}
+            >
+              <FolderPlus size={20} /> New folder
+            </button>
+            <button
+              className="gd-menu-item"
+              onClick={() => { setMobileNewSheetOpen(false); fileInputRef.current?.click(); }}
+            >
+              <Upload size={20} /> Upload files
+            </button>
+            <button
+              className="gd-menu-item"
+              onClick={() => { setMobileNewSheetOpen(false); setModal({ type: 'new-doc' }); }}
+            >
+              <FilePlus size={20} color="#1A73E8" /> New Markdown document
+            </button>
+          </div>
+        </div>
+      )}
 
       <nav className="gd-bottom-nav" aria-label="Mobile navigation">
         {([
@@ -2713,6 +2927,8 @@ export default function App() {
         file={previewFile}
         blob={previewBlob}
         loading={previewLoading}
+        progress={previewProgress}
+        loadError={previewError}
         hasPrev={previewIndex > 0}
         hasNext={previewIndex >= 0 && previewIndex < visibleFiles.length - 1}
         onPrev={() => previewIndex > 0 && openFilePreview(visibleFiles[previewIndex - 1])}
@@ -2721,9 +2937,21 @@ export default function App() {
           previewIndex < visibleFiles.length - 1 &&
           openFilePreview(visibleFiles[previewIndex + 1])
         }
-        onClose={() => {
+        onCancelLoad={() => {
+          previewAbortRef.current?.abort();
+          setPreviewLoading(false);
           setPreviewFile(null);
           setPreviewBlob(null);
+          setPreviewProgress(null);
+          setPreviewError(null);
+        }}
+        onRetryLoad={(f) => openFilePreview(f)}
+        onClose={() => {
+          previewAbortRef.current?.abort();
+          setPreviewFile(null);
+          setPreviewBlob(null);
+          setPreviewProgress(null);
+          setPreviewError(null);
         }}
         onDownload={handleDownload}
         onToggleStar={(f) => toggleStar('file', f.id)}

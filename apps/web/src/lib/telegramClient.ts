@@ -10,6 +10,7 @@ import {
   encodeManifest,
   encryptBytesTde1,
   encryptManifestCaption,
+  getMimeType,
   isEncryptedCaption,
   isInternalTelegramFile,
   mergeFolderStates,
@@ -817,12 +818,18 @@ export async function syncFromTelegramChannel(
       existing.parts.push(partInfo);
       existing.parts.sort((a, b) => a.partIndex - b.partIndex);
     } else {
+      const resolvedName = manifest?.n ?? (isEncryptedCaption(caption) ? `Encrypted file (${msg.id})` : fileName);
+      const rawMime = manifest?.m || doc.mimeType || '';
+      const resolvedMime =
+        rawMime && rawMime !== 'application/octet-stream'
+          ? rawMime
+          : getMimeType(resolvedName);
       filesById.set(fileId, {
         id: fileId,
-        name: manifest?.n ?? (isEncryptedCaption(caption) ? `Encrypted file (${msg.id})` : fileName),
+        name: resolvedName,
         folderId: manifest?.fid ?? null,
         folderPath: manifest?.p ?? '',
-        mimeType: manifest?.m ?? doc.mimeType ?? 'application/octet-stream',
+        mimeType: resolvedMime,
         sizeBytes: manifest?.s ?? docSize,
         contentHash: manifest?.h,
         hidden: manifest?.hd ?? false,
@@ -1153,29 +1160,114 @@ export async function deleteTelegramFileMessages(
   await withFloodRetry(() => client.deleteMessages(peer, ids, { revoke: true }));
 }
 
-/** Downloads and reassembles (and decrypts if TDE1) a file's parts from Telegram. */
+export interface DownloadProgressInfo {
+  downloadedBytes: number;
+  totalBytes: number;
+  partIndex: number;
+  partCount: number;
+  speedBps: number;
+}
+
+/** Resolves the most accurate MIME type (never leaves known media stuck as application/octet-stream). */
+export function resolveEffectiveMimeType(file: Pick<DriveFile, 'name' | 'mimeType'>): string {
+  const m = (file.mimeType || '').trim().toLowerCase();
+  if (m && m !== 'application/octet-stream') return m;
+  return getMimeType(file.name);
+}
+
+/**
+ * Downloads and reassembles (and decrypts if TDE1) a file's parts from Telegram with live
+ * chunked progress, speed measurement, and abort support.
+ */
 export async function downloadFileFromTelegram(
   channel: StorageChannelInfo,
   file: DriveFile,
   encryptionKey: Uint8Array | null,
   decryptBytes: (key: Uint8Array, data: Uint8Array) => Promise<Uint8Array>,
+  options?: {
+    onProgress?: (info: DownloadProgressInfo) => void;
+    signal?: AbortSignal;
+  },
 ): Promise<Blob> {
   const client = await getActiveTelegramClient();
   const peer = getInputChannel(channel);
   const sortedParts = [...file.parts].sort((a, b) => a.partIndex - b.partIndex);
   const blobs: BlobPart[] = [];
+  const totalBytes = Math.max(
+    file.sizeBytes || 0,
+    sortedParts.reduce((s, p) => s + (p.storedSize || p.partSize || 0), 0),
+  );
+  let completedBytes = 0;
+  const startedAt = performance.now();
 
-  for (const part of sortedParts) {
+  for (let i = 0; i < sortedParts.length; i++) {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Download cancelled', 'AbortError');
+    }
+    const part = sortedParts[i];
     if (!part.telegramMessageId) continue;
-    const msgs = await client.getMessages(peer, { ids: [part.telegramMessageId] });
+
+    const msgs = await withFloodRetry(() => client.getMessages(peer, { ids: [part.telegramMessageId!] }));
     const msg = msgs[0];
-    if (!msg) throw new Error(`Missing Telegram message ${part.telegramMessageId}`);
-    const data = await client.downloadMedia(msg, {});
-    if (!data) throw new Error(`Failed to download part ${part.partIndex + 1}`);
-    const raw = data instanceof Uint8Array ? data : new Uint8Array(data as unknown as ArrayBuffer);
-    const plain = file.encrypted && encryptionKey ? await decryptBytes(encryptionKey, raw) : raw;
-    blobs.push(plain.slice().buffer as ArrayBuffer);
+    if (!msg || !(msg instanceof Api.Message) || !msg.media) {
+      throw new Error(`Missing Telegram message #${part.telegramMessageId}. It may have been deleted from your channel.`);
+    }
+
+    const partChunks: Uint8Array[] = [];
+    let partDownloaded = 0;
+
+    // Stream chunks directly via iterDownload for responsive progress + instant abort
+    for await (const chunk of client.iterDownload({
+      file: msg.media,
+      requestSize: 512 * 1024,
+    })) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('Download cancelled', 'AbortError');
+      }
+      const arr = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as unknown as ArrayBuffer);
+      // Copy into a standalone Uint8Array so GramJS buffer reuse never corrupts bytes
+      const copy = new Uint8Array(arr.byteLength);
+      copy.set(arr);
+      partChunks.push(copy);
+      partDownloaded += copy.byteLength;
+
+      const currentTotal = completedBytes + partDownloaded;
+      const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
+      options?.onProgress?.({
+        downloadedBytes: currentTotal,
+        totalBytes: Math.max(totalBytes, currentTotal),
+        partIndex: i + 1,
+        partCount: sortedParts.length,
+        speedBps: currentTotal / elapsedSec,
+      });
+    }
+
+    // Merge part chunks
+    let partBytes: Uint8Array;
+    if (partChunks.length === 1) {
+      partBytes = partChunks[0];
+    } else {
+      partBytes = new Uint8Array(partDownloaded);
+      let off = 0;
+      for (const c of partChunks) {
+        partBytes.set(c, off);
+        off += c.byteLength;
+      }
+    }
+
+    completedBytes += partBytes.byteLength;
+
+    if (file.encrypted) {
+      if (!encryptionKey) {
+        throw new Error('This file is encrypted (TDE1). Load your encryption key in Settings → Encryption first.');
+      }
+      const plain = await decryptBytes(encryptionKey, partBytes);
+      blobs.push(plain.slice().buffer as ArrayBuffer);
+    } else {
+      blobs.push(partBytes.slice().buffer as ArrayBuffer);
+    }
   }
 
-  return new Blob(blobs, { type: file.mimeType || 'application/octet-stream' });
+  const effectiveMime = resolveEffectiveMimeType(file);
+  return new Blob(blobs, { type: effectiveMime });
 }

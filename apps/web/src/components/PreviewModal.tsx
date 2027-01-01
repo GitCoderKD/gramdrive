@@ -1,10 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ChevronLeft,
   ChevronRight,
   Download,
   Edit3,
   Info,
+  Lock,
   RotateCw,
   Save,
   Share2,
@@ -12,19 +14,36 @@ import {
   X,
   ZoomIn,
   ZoomOut,
-  Lock,
 } from 'lucide-react';
-import { formatBytes, isTextPreviewable, type DriveFile } from '@gramdrive/core';
+import {
+  classifyFile,
+  formatBytes,
+  getMimeType,
+  isTextPreviewable,
+  type DriveFile,
+} from '@gramdrive/core';
 import { FileTypeGlyph } from './FileIcons';
+
+export interface PreviewProgress {
+  downloadedBytes: number;
+  totalBytes: number;
+  partIndex: number;
+  partCount: number;
+  speedBps: number;
+}
 
 interface PreviewModalProps {
   file: DriveFile | null;
   blob: Blob | null;
   loading: boolean;
+  progress: PreviewProgress | null;
+  loadError: string | null;
   hasPrev: boolean;
   hasNext: boolean;
   onPrev: () => void;
   onNext: () => void;
+  onCancelLoad: () => void;
+  onRetryLoad: (file: DriveFile) => void;
   onClose: () => void;
   onDownload: (file: DriveFile) => void;
   onToggleStar: (file: DriveFile) => void;
@@ -33,14 +52,26 @@ interface PreviewModalProps {
   onSaveText: (file: DriveFile, newContent: string) => Promise<void>;
 }
 
+const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2];
+
+function effectiveMime(file: DriveFile): string {
+  const m = (file.mimeType || '').trim().toLowerCase();
+  if (m && m !== 'application/octet-stream') return m;
+  return getMimeType(file.name);
+}
+
 export const PreviewModal: React.FC<PreviewModalProps> = ({
   file,
   blob,
   loading,
+  progress,
+  loadError,
   hasPrev,
   hasNext,
   onPrev,
   onNext,
+  onCancelLoad,
+  onRetryLoad,
   onClose,
   onDownload,
   onToggleStar,
@@ -54,22 +85,34 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
     setZoom(1);
     setRotation(0);
     setEditing(false);
     setTextContent(null);
+    setVideoError(null);
+    setPlaybackRate(1);
 
     if (!blob || !file) {
       setObjectUrl(null);
       return;
     }
 
-    const url = URL.createObjectURL(blob);
+    const mime = effectiveMime(file);
+    // Ensure Blob carries the real media MIME type (Telegram documents often arrive as octet-stream)
+    const typedBlob =
+      blob.type && blob.type !== 'application/octet-stream'
+        ? blob
+        : new Blob([blob], { type: mime });
+    const url = URL.createObjectURL(typedBlob);
     setObjectUrl(url);
 
-    if (isTextPreviewable(file.mimeType, file.name) && blob.size <= 2 * 1024 * 1024) {
+    if (isTextPreviewable(mime, file.name) && blob.size <= 2 * 1024 * 1024) {
       blob.text().then((t) => setTextContent(t)).catch(() => setTextContent(null));
     }
 
@@ -79,12 +122,22 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   }, [blob, file?.id]);
 
   useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = playbackRate;
+    if (audioRef.current) audioRef.current.playbackRate = playbackRate;
+  }, [playbackRate, objectUrl]);
+
+  useEffect(() => {
     if (!file) return;
     const onKey = (e: KeyboardEvent) => {
       if (editing) return;
       if (e.key === 'Escape') onClose();
       else if (e.key === 'ArrowLeft' && hasPrev) onPrev();
       else if (e.key === 'ArrowRight' && hasNext) onNext();
+      else if (e.key === ' ' && videoRef.current && document.activeElement?.tagName !== 'BUTTON') {
+        e.preventDefault();
+        if (videoRef.current.paused) videoRef.current.play().catch(() => {});
+        else videoRef.current.pause();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -92,11 +145,20 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
   if (!file) return null;
 
-  const isImage = file.mimeType.startsWith('image/');
-  const isVideo = file.mimeType.startsWith('video/');
-  const isAudio = file.mimeType.startsWith('audio/');
-  const isPdf = file.mimeType === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+  const mime = effectiveMime(file);
+  const category = classifyFile(mime, file.name);
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+  const isImage = category === 'image';
+  const isVideo = category === 'video' || ['mp4', 'm4v', 'mkv', 'webm', 'mov', 'avi', 'ogv', '3gp'].includes(ext);
+  const isAudio = category === 'audio' || ['mp3', 'm4a', 'flac', 'wav', 'ogg', 'opus', 'aac'].includes(ext);
+  const isPdf = category === 'pdf';
   const isText = textContent !== null;
+  const isMkvOrLegacy = ['mkv', 'avi', 'wmv', 'flv', 'mov'].includes(ext);
+
+  const pct =
+    progress && progress.totalBytes > 0
+      ? Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100))
+      : 0;
 
   const handleSave = async () => {
     if (textContent === null) return;
@@ -115,7 +177,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
         <button className="gd-icon-btn" onClick={onClose} aria-label="Close preview">
           <X size={20} />
         </button>
-        <FileTypeGlyph mimeType={file.mimeType} fileName={file.name} size={20} />
+        <FileTypeGlyph mimeType={mime} fileName={file.name} size={20} />
         <span className="gd-lightbox-title">{file.name}</span>
         {file.encrypted && (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#d0bcff' }}>
@@ -123,6 +185,29 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
           </span>
         )}
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 }}>
+          {(isVideo || isAudio) && objectUrl && !videoError && (
+            <select
+              aria-label="Playback speed"
+              value={playbackRate}
+              onChange={(e) => setPlaybackRate(Number(e.target.value))}
+              style={{
+                background: 'rgba(255,255,255,0.12)',
+                color: '#fff',
+                border: '1px solid rgba(255,255,255,0.2)',
+                borderRadius: 999,
+                padding: '4px 8px',
+                fontSize: 12,
+                cursor: 'pointer',
+                marginRight: 4,
+              }}
+            >
+              {PLAYBACK_RATES.map((r) => (
+                <option key={r} value={r} style={{ color: '#000' }}>
+                  {r}×
+                </option>
+              ))}
+            </select>
+          )}
           {isImage && (
             <>
               <button className="gd-icon-btn" onClick={() => setZoom((z) => Math.max(0.5, z - 0.25))} title="Zoom out">
@@ -169,16 +254,84 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
         )}
 
         {loading ? (
-          <div style={{ textAlign: 'center', color: '#c4c7c5' }}>
-            <div style={{ fontSize: 15, fontWeight: 500, marginBottom: 6 }}>Loading from storage…</div>
-            <div style={{ fontSize: 12 }}>Streaming &amp; decrypting if protected with TDE1</div>
+          <div
+            style={{
+              textAlign: 'center',
+              background: '#282a2c',
+              padding: '32px 36px',
+              borderRadius: 24,
+              width: 'min(420px, 92%)',
+              color: '#e3e3e3',
+            }}
+          >
+            <div style={{ display: 'inline-flex', marginBottom: 14 }}>
+              <FileTypeGlyph mimeType={mime} fileName={file.name} size={32} boxed />
+            </div>
+            <div style={{ fontSize: 16, fontWeight: 500, marginBottom: 6 }}>
+              {isVideo ? 'Buffering video from Telegram…' : 'Downloading from Telegram…'}
+            </div>
+            <div style={{ fontSize: 13, color: '#c4c7c5', marginBottom: 14 }}>
+              {progress && progress.totalBytes > 0
+                ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)} · ${pct}%${
+                    progress.speedBps > 0 ? ` · ${formatBytes(progress.speedBps)}/s` : ''
+                  }${progress.partCount > 1 ? ` · Part ${progress.partIndex}/${progress.partCount}` : ''}`
+                : `Preparing ${formatBytes(file.sizeBytes)}…`}
+            </div>
+            <div
+              style={{
+                height: 6,
+                borderRadius: 999,
+                background: 'rgba(255,255,255,0.14)',
+                overflow: 'hidden',
+                marginBottom: 18,
+              }}
+            >
+              <div
+                style={{
+                  height: '100%',
+                  width: `${Math.max(4, pct)}%`,
+                  background: '#a8c7fa',
+                  borderRadius: 999,
+                  transition: 'width 0.2s linear',
+                }}
+              />
+            </div>
+            {file.sizeBytes > 120 * 1024 * 1024 && (
+              <div style={{ fontSize: 12, color: '#fdd663', marginBottom: 14, lineHeight: 1.45 }}>
+                Large video ({formatBytes(file.sizeBytes)}): downloading via MTProto into browser memory. For very large files, downloading directly and opening in VLC is fastest.
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
+              <button className="md-btn md-btn-outlined md-btn-sm" style={{ color: '#e8eaed', borderColor: '#5f6368' }} onClick={onCancelLoad}>
+                Cancel
+              </button>
+              <button className="md-btn md-btn-tonal md-btn-sm" onClick={() => onDownload(file)}>
+                <Download size={14} /> Download
+              </button>
+            </div>
+          </div>
+        ) : loadError ? (
+          <div style={{ textAlign: 'center', background: '#282a2c', padding: 36, borderRadius: 24, maxWidth: 460 }}>
+            <AlertCircle size={40} color="#f2b8b5" style={{ marginBottom: 12 }} />
+            <h3 style={{ margin: '0 0 8px' }}>Could not load “{file.name}”</h3>
+            <p style={{ color: '#c4c7c5', fontSize: 13, marginBottom: 20, lineHeight: 1.5 }}>{loadError}</p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
+              <button className="md-btn md-btn-filled" onClick={() => onRetryLoad(file)}>
+                Try again
+              </button>
+              <button className="md-btn md-btn-tonal" onClick={() => onDownload(file)}>
+                <Download size={16} /> Download
+              </button>
+            </div>
           </div>
         ) : !blob ? (
           <div style={{ textAlign: 'center', background: '#282a2c', padding: 36, borderRadius: 24, maxWidth: 420 }}>
-            <FileTypeGlyph mimeType={file.mimeType} fileName={file.name} size={42} boxed />
+            <div style={{ display: 'inline-flex' }}>
+              <FileTypeGlyph mimeType={mime} fileName={file.name} size={42} boxed />
+            </div>
             <h3 style={{ margin: '16px 0 8px' }}>{file.name}</h3>
             <p style={{ color: '#c4c7c5', fontSize: 13, marginBottom: 20 }}>
-              {formatBytes(file.sizeBytes)} · Preview unavailable offline.
+              {formatBytes(file.sizeBytes)} · Connect Telegram or download to open this file.
             </p>
             <button className="md-btn md-btn-filled" onClick={() => onDownload(file)}>
               <Download size={16} /> Download
@@ -199,20 +352,61 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
             }}
           />
         ) : isVideo && objectUrl ? (
-          <video
-            src={objectUrl}
-            controls
-            autoPlay
-            style={{ maxWidth: '92%', maxHeight: '82vh', borderRadius: 12, background: '#000' }}
-          />
+          videoError ? (
+            <div style={{ textAlign: 'center', background: '#282a2c', padding: 36, borderRadius: 24, maxWidth: 480 }}>
+              <AlertCircle size={40} color="#fdd663" style={{ marginBottom: 12 }} />
+              <h3 style={{ margin: '0 0 10px' }}>Your browser can’t play this video format</h3>
+              <p style={{ color: '#c4c7c5', fontSize: 13, marginBottom: 18, lineHeight: 1.55 }}>
+                {videoError}
+                {isMkvOrLegacy && (
+                  <>
+                    <br />
+                    <strong>Tip:</strong> Browsers have limited support for <code>.{ext}</code> files (especially H.265/HEVC or AC3/DTS audio). Download the file and open it in <strong>VLC</strong>, or upload H.264 <code>.mp4</code> for instant in-browser playback.
+                  </>
+                )}
+              </p>
+              <button className="md-btn md-btn-filled" onClick={() => onDownload(file)}>
+                <Download size={16} /> Download to play in VLC
+              </button>
+            </div>
+          ) : (
+            <div style={{ width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+              <video
+                ref={videoRef}
+                key={objectUrl}
+                src={objectUrl}
+                controls
+                playsInline
+                autoPlay
+                preload="auto"
+                onError={() => {
+                  const errCode = videoRef.current?.error?.code;
+                  setVideoError(
+                    errCode === 4
+                      ? `Unsupported container or codec (${mime}).`
+                      : `Video playback failed (error code ${errCode ?? 'unknown'}).`,
+                  );
+                }}
+                style={{ maxWidth: '94%', maxHeight: '78vh', borderRadius: 14, background: '#000', boxShadow: '0 8px 32px rgba(0,0,0,0.5)' }}
+              >
+                <source src={objectUrl} type={mime} />
+                Your browser does not support HTML5 video playback.
+              </video>
+              {isMkvOrLegacy && (
+                <div style={{ fontSize: 12, color: '#9aa0a6' }}>
+                  Playing <code>.{ext}</code> container — if there is no audio or video, download it for VLC.
+                </div>
+              )}
+            </div>
+          )
         ) : isAudio && objectUrl ? (
           <div style={{ background: '#282a2c', padding: 36, borderRadius: 28, width: 'min(440px, 100%)', textAlign: 'center' }}>
             <div style={{ display: 'inline-flex', marginBottom: 18 }}>
-              <FileTypeGlyph mimeType={file.mimeType} fileName={file.name} size={44} boxed />
+              <FileTypeGlyph mimeType={mime} fileName={file.name} size={44} boxed />
             </div>
             <h3 style={{ margin: '0 0 6px', fontSize: 18 }}>{file.name}</h3>
             <p style={{ margin: '0 0 22px', fontSize: 13, color: '#9aa0a6' }}>{formatBytes(file.sizeBytes)}</p>
-            <audio src={objectUrl} controls autoPlay style={{ width: '100%' }} />
+            <audio ref={audioRef} src={objectUrl} controls autoPlay preload="auto" style={{ width: '100%' }} />
           </div>
         ) : isPdf && objectUrl ? (
           <iframe
@@ -236,11 +430,11 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
         ) : (
           <div style={{ textAlign: 'center', background: '#282a2c', padding: 36, borderRadius: 24, maxWidth: 420 }}>
             <div style={{ display: 'inline-flex' }}>
-              <FileTypeGlyph mimeType={file.mimeType} fileName={file.name} size={44} boxed />
+              <FileTypeGlyph mimeType={mime} fileName={file.name} size={44} boxed />
             </div>
             <h3 style={{ margin: '16px 0 8px' }}>{file.name}</h3>
             <p style={{ color: '#c4c7c5', fontSize: 13, marginBottom: 20 }}>
-              {file.mimeType} · {formatBytes(file.sizeBytes)}
+              {mime} · {formatBytes(file.sizeBytes)}
             </p>
             <button className="md-btn md-btn-filled" onClick={() => onDownload(file)}>
               <Download size={16} /> Download file
