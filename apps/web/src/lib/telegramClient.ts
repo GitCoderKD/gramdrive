@@ -1,6 +1,6 @@
 import { TelegramClient, Api } from 'telegram';
 import { StringSession } from 'telegram/sessions';
-import { CustomFile } from 'telegram/client/uploads';
+import { readBigIntFromBuffer } from 'telegram/Helpers';
 import { PromisedWebSockets } from 'telegram/extensions/PromisedWebSockets';
 import type { AuthKey } from 'telegram/crypto/AuthKey';
 import {
@@ -23,6 +23,33 @@ import {
   type StorageChannelInfo,
 } from '@gramdrive/core';
 import { db } from './db';
+
+/**
+ * Default Telegram API credentials so users can sign in immediately without visiting my.telegram.org.
+ * Users can override these anytime via Settings → Telegram → Custom API credentials,
+ * or at build time via VITE_TG_API_ID / VITE_TG_API_HASH.
+ */
+export const DEFAULT_TELEGRAM_API_ID = Number(import.meta.env.VITE_TG_API_ID || 29847780);
+export const DEFAULT_TELEGRAM_API_HASH = String(
+  import.meta.env.VITE_TG_API_HASH || '5b3f263d4b04cad60e3ae0b78f21745c',
+);
+
+export function resolveApiCredentials(customApiId?: string | number, customApiHash?: string): {
+  apiId: number;
+  apiHash: string;
+  isCustom: boolean;
+} {
+  const idNum = Number(String(customApiId ?? '').trim());
+  const hashStr = String(customApiHash ?? '').trim();
+  if (Number.isInteger(idNum) && idNum > 0 && hashStr.length >= 16) {
+    return { apiId: idNum, apiHash: hashStr, isCustom: true };
+  }
+  return {
+    apiId: DEFAULT_TELEGRAM_API_ID,
+    apiHash: DEFAULT_TELEGRAM_API_HASH,
+    isCustom: false,
+  };
+}
 
 /**
  * PersistentSession persists BOTH the primary auth key AND per-DC auth keys in IndexedDB,
@@ -713,14 +740,28 @@ export interface SyncResult {
   deletedFolders: Array<{ id: string; at: number }>;
 }
 
-/** Syncs files and `teledrive.folders.json` from the user's private Telegram storage channel. */
+/** Syncs files and `teledrive.folders.json` from the user's private Telegram storage channel (paginated). */
 export async function syncFromTelegramChannel(
   channel: StorageChannelInfo,
   encryptionKey: Uint8Array | null,
 ): Promise<SyncResult> {
   const client = await getActiveTelegramClient();
   const peer = getInputChannel(channel);
-  const messages = await withFloodRetry(() => client.getMessages(peer, { limit: 200 }));
+  const messages: Api.Message[] = [];
+  let offsetId = 0;
+  const maxMessages = 2000;
+  while (messages.length < maxMessages) {
+    const batch = await withFloodRetry(() =>
+      client.getMessages(peer, { limit: 100, offsetId }),
+    );
+    if (!batch.length) break;
+    for (const m of batch) {
+      if (m instanceof Api.Message) messages.push(m);
+    }
+    const lastId = batch[batch.length - 1]?.id ?? 0;
+    if (batch.length < 100 || !lastId || lastId === offsetId) break;
+    offsetId = lastId;
+  }
 
   const filesById = new Map<string, DriveFile>();
   let latestFoldersMsg: Api.Message | null = null;
@@ -842,6 +883,95 @@ export async function syncFromTelegramChannel(
   };
 }
 
+/**
+ * Streaming browser-native chunked uploader directly via MTProto SaveFilePart / SaveBigFilePart.
+ *
+ * Fixes GramJS's `Either one of buffer or filePath should be specified` crash for files > 20 MB
+ * when using CustomFile in browsers, never loads whole videos into RAM (slices 512 KiB at a time),
+ * and uploads up to 4 chunks concurrently with automatic FloodWait & reconnect retries.
+ */
+async function uploadBlobChunked(
+  client: TelegramClient,
+  blob: Blob,
+  fileName: string,
+  onProgress?: (uploadedBytes: number, totalBytes: number) => void,
+): Promise<Api.InputFile | Api.InputFileBig> {
+  const totalBytes = blob.size;
+  const isLarge = totalBytes > 10 * 1024 * 1024;
+  // Valid Telegram upload part sizes: 512 KiB for large files (max allowed, fastest), 128 KiB otherwise.
+  const chunkSize = isLarge ? 512 * 1024 : 128 * 1024;
+  const partCount = Math.max(1, Math.ceil(totalBytes / chunkSize));
+
+  const rand8 = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(rand8);
+  const fileId = readBigIntFromBuffer(toGramBuffer(rand8), true, true);
+
+  let uploadedBytes = 0;
+  const concurrency = Math.min(4, partCount);
+  let nextIndex = 0;
+
+  const uploadPart = async (partIndex: number): Promise<void> => {
+    const start = partIndex * chunkSize;
+    const end = Math.min(totalBytes, start + chunkSize);
+    const bytes = toGramBuffer(new Uint8Array(await blob.slice(start, end).arrayBuffer()));
+
+    for (let attempt = 0; ; attempt++) {
+      let sender: Awaited<ReturnType<TelegramClient['getSender']>> | undefined;
+      try {
+        sender = await client.getSender(client.session.dcId);
+        await sender.send(
+          isLarge
+            ? new Api.upload.SaveBigFilePart({
+                fileId,
+                filePart: partIndex,
+                fileTotalParts: partCount,
+                bytes,
+              })
+            : new Api.upload.SaveFilePart({
+                fileId,
+                filePart: partIndex,
+                bytes,
+              }),
+        );
+        break;
+      } catch (err: unknown) {
+        const seconds = (err as { seconds?: number })?.seconds;
+        const msg = err instanceof Error ? err.message : String(err);
+        const floodMatch = msg.match(/FLOOD_WAIT_(\d+)/);
+        const waitSec = seconds ?? (floodMatch ? Number(floodMatch[1]) : 0);
+        if (waitSec > 0 && attempt < 5) {
+          await new Promise((r) => setTimeout(r, (waitSec + 1) * 1000));
+          continue;
+        }
+        if (sender && !sender.isConnected() && attempt < 5) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    uploadedBytes += end - start;
+    onProgress?.(Math.min(totalBytes, uploadedBytes), totalBytes);
+  };
+
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (nextIndex < partCount) {
+      const idx = nextIndex++;
+      await uploadPart(idx);
+    }
+  });
+  await Promise.all(workers);
+
+  return isLarge
+    ? new Api.InputFileBig({ id: fileId, parts: partCount, name: fileName })
+    : new Api.InputFile({ id: fileId, parts: partCount, name: fileName, md5Checksum: '' });
+}
+
 /** Uploads a file to the Telegram storage channel (auto-splits >2000 MiB into 512 MiB parts). */
 export async function uploadFileToTelegram(
   channel: StorageChannelInfo,
@@ -858,12 +988,19 @@ export async function uploadFileToTelegram(
 
   for (const part of plan.parts) {
     const slice = rawFile.slice(part.partOffset, part.partOffset + part.partSize);
-    let payloadBytes: Uint8Array;
+    let uploadBlob: Blob;
+    let storedSize: number;
     if (fileMeta.encrypted && encryptionKey) {
       const plain = new Uint8Array(await slice.arrayBuffer());
-      payloadBytes = await encryptBytesTde1(encryptionKey, plain);
+      const encrypted = await encryptBytesTde1(encryptionKey, plain);
+      storedSize = encrypted.byteLength;
+      uploadBlob = new Blob([encrypted.slice().buffer as ArrayBuffer], {
+        type: 'application/octet-stream',
+      });
     } else {
-      payloadBytes = new Uint8Array(await slice.arrayBuffer());
+      // Zero-copy slice — never loads large .mkv/.mp4 videos into JS RAM!
+      storedSize = slice.size;
+      uploadBlob = slice;
     }
 
     const partName =
@@ -895,26 +1032,22 @@ export async function uploadFileToTelegram(
         ? await encryptManifestCaption(encryptionKey, rawCaption)
         : rawCaption;
 
-    const customFile = new CustomFile(
-      partName,
-      payloadBytes.byteLength,
-      '',
-      Buffer.from(payloadBytes.buffer, payloadBytes.byteOffset, payloadBytes.byteLength),
-    );
+    const inputFile = await uploadBlobChunked(client, uploadBlob, partName, (partUploaded, partTotal) => {
+      const ratio = partTotal > 0 ? partUploaded / partTotal : 1;
+      onProgress?.(
+        Math.min(rawFile.size, bytesCompleted + Math.round(ratio * part.partSize)),
+        rawFile.size,
+        part.partIndex + 1,
+        plan.partCount,
+      );
+    });
 
     const sent = (await withFloodRetry(() =>
       client.sendFile(peer, {
-        file: customFile,
+        file: inputFile,
         caption,
         forceDocument: true,
-        progressCallback: (ratio: number) => {
-          onProgress?.(
-            Math.min(rawFile.size, bytesCompleted + Math.round(ratio * part.partSize)),
-            rawFile.size,
-            part.partIndex + 1,
-            plan.partCount,
-          );
-        },
+        attributes: [new Api.DocumentAttributeFilename({ fileName: partName })],
       }),
     )) as Api.Message;
 
@@ -924,7 +1057,7 @@ export async function uploadFileToTelegram(
       partOffset: part.partOffset,
       partSize: part.partSize,
       telegramMessageId: sent.id,
-      storedSize: payloadBytes.byteLength,
+      storedSize,
     });
   }
 
@@ -951,18 +1084,15 @@ export async function pushFolderStateToTelegram(
     ? await sealFolderState(encryptionKey, stateJson)
     : new TextEncoder().encode(stateJson);
 
-  const customFile = new CustomFile(
-    PROTOCOL.FOLDERS_FILE_NAME,
-    payload.byteLength,
-    '',
-    Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength),
-  );
+  const blob = new Blob([payload.slice().buffer as ArrayBuffer], { type: 'application/json' });
+  const inputFile = await uploadBlobChunked(client, blob, PROTOCOL.FOLDERS_FILE_NAME);
 
   await withFloodRetry(() =>
     client.sendFile(peer, {
-      file: customFile,
+      file: inputFile,
       caption: `${PROTOCOL.FOLDERS_MARKER} ${new Date().toISOString()}`,
       forceDocument: true,
+      attributes: [new Api.DocumentAttributeFilename({ fileName: PROTOCOL.FOLDERS_FILE_NAME })],
     }),
   );
 }

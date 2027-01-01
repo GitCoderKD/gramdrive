@@ -28,6 +28,7 @@ import {
   listStorageChannels,
   normalizePhoneNumber,
   resendPhoneCodeSms,
+  resolveApiCredentials,
   startPhoneLogin,
   startQrLogin,
 } from '../lib/telegramClient';
@@ -95,6 +96,9 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
 
   // Telegram auth state
   const [authMethod, setAuthMethod] = useState<'qr' | 'phone'>('qr');
+  const [useCustomCreds, setUseCustomCreds] = useState(
+    () => Boolean(localStorage.getItem('gd_last_api_id') && localStorage.getItem('gd_last_api_hash')),
+  );
   const [apiId, setApiId] = useState(() => localStorage.getItem('gd_last_api_id') || '');
   const [apiHash, setApiHash] = useState(() => localStorage.getItem('gd_last_api_hash') || '');
   const [phone, setPhone] = useState('');
@@ -129,9 +133,25 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
     };
   }, []);
 
-  const persistApiInputs = (id: string, hash: string) => {
-    localStorage.setItem('gd_last_api_id', id.trim());
-    localStorage.setItem('gd_last_api_hash', hash.trim());
+  const persistApiInputs = (id: string, hash: string, custom: boolean) => {
+    if (custom && id.trim() && hash.trim()) {
+      localStorage.setItem('gd_last_api_id', id.trim());
+      localStorage.setItem('gd_last_api_hash', hash.trim());
+    } else if (!custom) {
+      localStorage.removeItem('gd_last_api_id');
+      localStorage.removeItem('gd_last_api_hash');
+    }
+  };
+
+  const getActiveCreds = () => {
+    if (useCustomCreds) {
+      const numId = Number(apiId.trim());
+      if (!Number.isInteger(numId) || numId <= 0 || !apiHash.trim()) {
+        return null;
+      }
+      return resolveApiCredentials(numId, apiHash.trim());
+    }
+    return resolveApiCredentials();
   };
 
   const stopQrLogin = () => {
@@ -145,20 +165,20 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
 
   const handleStartQr = async () => {
     setAuthError('');
-    const numId = Number(apiId.trim());
-    if (!Number.isInteger(numId) || numId <= 0 || !apiHash.trim()) {
-      setAuthError('Enter a valid numeric api_id and api_hash from my.telegram.org first.');
+    const creds = getActiveCreds();
+    if (!creds) {
+      setAuthError('Enter a valid numeric custom api_id and api_hash, or switch back to default credentials.');
       return;
     }
-    persistApiInputs(apiId, apiHash);
+    persistApiInputs(apiId, apiHash, useCustomCreds);
     stopQrLogin();
     const controller = new AbortController();
     qrAbortRef.current = controller;
     setAuthBusy(true);
     try {
       const res = await startQrLogin(
-        numId,
-        apiHash.trim(),
+        creds.apiId,
+        creds.apiHash,
         controller.signal,
         async (url) => {
           setQrUrl(url);
@@ -190,16 +210,20 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
 
   const handleSendCode = async (forceSMS = false) => {
     setAuthError('');
-    const numId = Number(apiId.trim());
-    if (!Number.isInteger(numId) || numId <= 0 || !apiHash.trim() || !phone.trim()) {
-      setAuthError('Enter a valid numeric api_id, api_hash, and phone number (with country code).');
+    const creds = getActiveCreds();
+    if (!creds) {
+      setAuthError('Enter a valid numeric custom api_id and api_hash, or switch back to default credentials.');
       return;
     }
-    persistApiInputs(apiId, apiHash);
+    if (!phone.trim()) {
+      setAuthError('Enter your phone number with country code (e.g. +919876543210).');
+      return;
+    }
+    persistApiInputs(apiId, apiHash, useCustomCreds);
     stopQrLogin();
     setAuthBusy(true);
     try {
-      const res = await startPhoneLogin(numId, apiHash.trim(), phone.trim(), forceSMS);
+      const res = await startPhoneLogin(creds.apiId, creds.apiHash, phone.trim(), forceSMS);
       setPhone(res.normalizedPhone);
       setPhoneCodeHash(res.phoneCodeHash);
       setCodeViaApp(res.isCodeViaApp);
@@ -233,11 +257,16 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
 
   const handleCompleteLogin = async () => {
     setAuthError('');
+    const creds = getActiveCreds();
+    if (!creds) {
+      setAuthError('Invalid API credentials.');
+      return;
+    }
     setAuthBusy(true);
     try {
       const res = await completePhoneLogin(
-        Number(apiId.trim()),
-        apiHash.trim(),
+        creds.apiId,
+        creds.apiHash,
         normalizePhoneNumber(phone),
         phoneCodeHash,
         code.trim(),
@@ -397,7 +426,7 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                       style={{ color: 'var(--md-error)', marginLeft: 'auto' }}
                       onClick={onDisconnect}
                     >
-                      Disconnect &amp; return to Sandbox
+                      Sign out
                     </button>
                   </div>
 
@@ -430,11 +459,7 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                       marginBottom: 16,
                     }}
                   >
-                    <strong>Bring your own Telegram API keys</strong> (100% private — stored only in your browser IndexedDB and sent solely to Telegram over WSS). Get them free at{' '}
-                    <a href="https://my.telegram.org" target="_blank" rel="noreferrer">
-                      my.telegram.org
-                    </a>{' '}
-                    → <em>API development tools</em>.
+                    <strong>Sign in with your Telegram account</strong> — your session stays privately inside your browser and connects directly to Telegram over encrypted WSS. No server ever sees your files or keys.
                   </div>
 
                   {authError && (
@@ -444,7 +469,7 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                   )}
 
                   {/* Method Switcher: QR Code (recommended — bypasses OTP issues) vs Phone OTP */}
-                  <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+                  <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
                     <button
                       type="button"
                       className={`md-btn md-btn-sm ${authMethod === 'qr' ? 'md-btn-tonal' : 'md-btn-outlined'}`}
@@ -468,16 +493,53 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                     </button>
                   </div>
 
+                  {/* Optional Custom API Credentials */}
                   {(authMethod === 'qr' || step === 'creds') && (
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 12 }}>
-                      <div className="md-field">
-                        <label className="md-label">api_id</label>
-                        <input className="md-input" placeholder="12345678" value={apiId} onChange={(e) => setApiId(e.target.value)} />
-                      </div>
-                      <div className="md-field">
-                        <label className="md-label">api_hash</label>
-                        <input className="md-input" placeholder="0123456789abcdef..." value={apiHash} onChange={(e) => setApiHash(e.target.value)} />
-                      </div>
+                    <div style={{ marginBottom: 14 }}>
+                      <label
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          fontSize: 12.5,
+                          color: 'var(--md-on-surface-variant)',
+                          cursor: 'pointer',
+                          userSelect: 'none',
+                          marginBottom: useCustomCreds ? 10 : 0,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={useCustomCreds}
+                          onChange={(e) => {
+                            setUseCustomCreds(e.target.checked);
+                            setAuthError('');
+                          }}
+                          style={{ accentColor: 'var(--md-primary)' }}
+                        />
+                        Use custom Telegram API credentials (optional)
+                      </label>
+                      {useCustomCreds && (
+                        <>
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 12 }}>
+                            <div className="md-field" style={{ marginBottom: 6 }}>
+                              <label className="md-label">api_id</label>
+                              <input className="md-input" placeholder="12345678" value={apiId} onChange={(e) => setApiId(e.target.value)} />
+                            </div>
+                            <div className="md-field" style={{ marginBottom: 6 }}>
+                              <label className="md-label">api_hash</label>
+                              <input className="md-input" placeholder="0123456789abcdef..." value={apiHash} onChange={(e) => setApiHash(e.target.value)} />
+                            </div>
+                          </div>
+                          <div className="md-hint">
+                            Get your own free keys at{' '}
+                            <a href="https://my.telegram.org" target="_blank" rel="noreferrer">
+                              my.telegram.org
+                            </a>{' '}
+                            → <em>API development tools</em>.
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
 

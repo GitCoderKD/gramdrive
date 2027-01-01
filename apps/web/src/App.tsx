@@ -162,15 +162,15 @@ export default function App() {
 
   // Connection & settings state
   const [mode, setMode] = useState<'demo' | 'telegram'>('demo');
-  const [userName, setUserName] = useState('Sandbox User');
-  const [userHandle, setUserHandle] = useState('Local IndexedDB');
+  const [userName, setUserName] = useState('Local Account');
+  const [userHandle, setUserHandle] = useState('Offline workspace');
   const [activeChannel, setActiveChannel] = useState<StorageChannelInfo | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [themeMode, setThemeMode] = useState<ThemeMode>('light');
   const [accent, setAccent] = useState<AccentTheme>('blue');
   const [encryptUploads, setEncryptUploads] = useState(false);
   const [encryptionKey, setEncryptionKey] = useState<Uint8Array | null>(null);
-  const [workerUrl, setWorkerUrl] = useState('');
+  const [workerUrl, setWorkerUrl] = useState('https://gramdrive-worker.joker-verse.workers.dev');
   const [ownerToken, setOwnerToken] = useState('');
 
   // Navigation & view state
@@ -269,7 +269,7 @@ export default function App() {
         getSetting<ViewMode>('view_mode', 'grid'),
         getSetting<boolean>('encrypt_uploads', false),
         getSetting<string>('content_key_b64', ''),
-        getSetting<string>('worker_url', ''),
+        getSetting<string>('worker_url', 'https://gramdrive-worker.joker-verse.workers.dev'),
         getSetting<string>('owner_token', ''),
         db.credentials.get(1),
       ]);
@@ -361,7 +361,15 @@ export default function App() {
       setSyncing(true);
       try {
         const result = await syncFromTelegramChannel(ch, encryptionKey);
-        await db.transaction('rw', db.files, db.folders, db.deletedFolders, async () => {
+        await db.transaction('rw', db.files, db.folders, db.deletedFolders, db.blobs, async () => {
+          // Clear initial sample/demo items once connected to a real Telegram drive channel
+          const existingFiles = await db.files.toArray();
+          const demoIds = existingFiles.filter((f) => f.isDemo).map((f) => f.id);
+          if (demoIds.length > 0) {
+            await db.files.bulkDelete(demoIds);
+            await db.blobs.bulkDelete(demoIds);
+            await db.folders.bulkDelete(['fld-docs', 'fld-media', 'fld-code', 'fld-vault', 'fld-sub-specs']);
+          }
           await db.files.bulkPut(result.files);
           await db.folders.bulkPut(result.folders);
           await db.deletedFolders.bulkPut(result.deletedFolders);
@@ -601,6 +609,8 @@ export default function App() {
 
       setTransfersOpen(true);
       setTransfersMinimized(false);
+      let succeeded = 0;
+      let failed = 0;
 
       for (const raw of incoming) {
         const transferId = generateId();
@@ -691,7 +701,9 @@ export default function App() {
             itemType: 'file',
             detail: `Uploaded ${formatBytes(raw.size)}${shouldEncrypt ? ' (AES-256-GCM)' : ''}`,
           });
+          succeeded += 1;
         } catch (err) {
+          failed += 1;
           setTransfers((prev) =>
             prev.map((t) =>
               t.id === transferId
@@ -701,7 +713,13 @@ export default function App() {
           );
         }
       }
-      pushToast(`Uploaded ${incoming.length} file${incoming.length === 1 ? '' : 's'}`);
+      if (failed > 0 && succeeded === 0) {
+        pushToast(`Upload failed for ${failed} file${failed === 1 ? '' : 's'}`);
+      } else if (failed > 0) {
+        pushToast(`Uploaded ${succeeded}, failed ${failed}`);
+      } else {
+        pushToast(`Uploaded ${succeeded} file${succeeded === 1 ? '' : 's'}`);
+      }
     },
     [section, currentFolderId, folders, files, encryptUploads, encryptionKey, mode, activeChannel, logActivity, pushToast],
   );
@@ -1356,7 +1374,7 @@ export default function App() {
             title="Storage backend settings"
           >
             <span className={`gd-status-dot ${mode === 'telegram' ? 'online' : 'demo'}`} />
-            {mode === 'telegram' ? activeChannel?.title || 'Telegram Live' : 'Sandbox Mode'}
+            {mode === 'telegram' ? activeChannel?.title || 'Connected' : 'Connect Telegram'}
           </button>
 
           {mode === 'telegram' && (
@@ -1620,7 +1638,7 @@ export default function App() {
               <div style={{ fontSize: 13 }}>
                 {mode === 'telegram'
                   ? `Uploading to Telegram channel “${activeChannel?.title || 'TeleDrive'}”`
-                  : 'Saving to local IndexedDB sandbox (connect Telegram anytime)'}
+                  : 'Saving locally — connect Telegram anytime to sync to the cloud'}
               </div>
             </div>
           )}
@@ -2680,9 +2698,9 @@ export default function App() {
             await db.credentials.delete(1);
             setMode('demo');
             setActiveChannel(null);
-            setUserName('Sandbox User');
-            setUserHandle('Local IndexedDB');
-            pushToast('Disconnected from Telegram — back in Sandbox Mode.');
+            setUserName('Local Account');
+            setUserHandle('Offline workspace');
+            pushToast('Signed out from Telegram.');
           }}
           onSyncNow={() => syncTelegram()}
           onToast={pushToast}

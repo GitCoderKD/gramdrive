@@ -23,10 +23,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
-      - name: Upload APK artifact
+      - name: Build Debug & Signed Release APKs
+        run: gradle assembleDebug assembleRelease --stacktrace
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: GramDrive-debug-apk
           path: apps/android/app/build/outputs/apk/debug/*.apk
+      - name: Upload Release APK (install on phone)
+        uses: actions/upload-artifact@v4
+        with:
+          name: GramDrive-release-apk
+          path: apps/android/app/build/outputs/apk/release/*.apk

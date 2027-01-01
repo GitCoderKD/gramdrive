@@ -60,7 +60,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
           <div>
             <div style={{ fontSize: 13, color: 'var(--md-on-surface-muted)', marginBottom: 4 }}>
-              {mode === 'telegram' ? `Telegram Channel: ${channelTitle || 'TeleDrive'}` : 'Local Browser Sandbox (IndexedDB)'}
+              {mode === 'telegram' ? `Telegram Channel: ${channelTitle || 'TeleDrive'}` : 'Local Browser Storage'}
             </div>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
               <span style={{ fontSize: 32, fontWeight: 500, letterSpacing: '-0.02em' }}>

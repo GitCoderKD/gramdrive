@@ -66,12 +66,11 @@ GramDrive is a production-ready **Google Drive clone** (Web + Android) built wit
 - **Full MTProto file limits**: Connects directly from your browser via **GramJS over WebSockets** (2 GB free / 4 GB Premium per message, **512 MiB chunk splitting** for arbitrarily large files).
 - **100% TeleDrive & Teldra compatible**: Uses the exact \`td1:\` / \`tde1:\` caption manifests, \`teledrive.folders.json\` (\`TDFS\` sealed when encrypted), and \`TDKB\` passphrase key backups.
 
-## Try Everything Right Now
-You are currently in **Instant Sandbox Mode** stored locally in your browser's IndexedDB:
+## Quick Start
 1. Drag and drop real files or folders anywhere onto this window.
-2. Create folders, change folder colors, move items, star favorites, or send to Trash.
+2. Create folders, customize colors, move items, star favorites, or manage Trash.
 3. Click any file to preview (Images, PDFs, Video, Audio, Markdown, Code, CSV) or edit text files directly!
-4. Click **Sandbox Mode** in the top bar (or open **Settings → Telegram**) to connect your real Telegram account using your own \`api_id\` and \`api_hash\` from \`my.telegram.org\`.
+4. Click **Connect Telegram** in the top bar (or open **Settings → Telegram**) to sign in with one QR scan and unlock unlimited cloud storage.
 
 ## Keyboard Shortcuts
 Press \`?\` anytime to view the full list of Google Drive shortcuts.

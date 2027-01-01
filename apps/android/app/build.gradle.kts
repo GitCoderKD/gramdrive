@@ -13,16 +13,27 @@ android {
         applicationId = "com.gramdrive.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // Default Telegram API credentials (users can override in Settings → Telegram)
+        buildConfigField("int", "DEFAULT_TG_API_ID", "29847780")
+        buildConfigField("String", "DEFAULT_TG_API_HASH", "\"5b3f263d4b04cad60e3ae0b78f21745c\"")
+        buildConfigField("String", "DEFAULT_WORKER_URL", "\"https://gramdrive-worker.joker-verse.workers.dev\"")
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ""
+            isDebuggable = true
+        }
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            isMinifyEnabled = false
+            isShrinkResources = false
+            // Sign with debug key by default so CI APKs install directly on real devices
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -41,11 +52,15 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 }
@@ -67,6 +82,7 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.zxing.core)
 
     // Official prebuilt TDLib wrapper (Apache 2.0, same library used by Mahmud0808/TeleDrive)
     implementation(libs.tdlib.aar)

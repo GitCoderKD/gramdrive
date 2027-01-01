@@ -175,7 +175,7 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
                       <span style={{ fontSize: 12, color: 'var(--md-on-surface-muted)' }}>
                         {selectedFile.telegramMessageId
                           ? `Telegram message #${selectedFile.telegramMessageId}`
-                          : 'Stored in local IndexedDB sandbox'}
+                          : 'Stored locally on this device'}
                       </span>
                     </div>
                   </div>
