@@ -301,6 +301,7 @@ fun StorageAnalyticsContent(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsDialog(
     store: DriveStore,

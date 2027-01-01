@@ -474,7 +474,7 @@ class TdLibEngine(
     suspend fun pushFolders(folders: List<DriveFolder>) {
         if (currentChatId == 0L) return
         val state = RemoteFolderState(
-            v = 1,
+            version = 1,
             folders = folders.map {
                 RemoteFolderEntry(
                     id = it.id,
