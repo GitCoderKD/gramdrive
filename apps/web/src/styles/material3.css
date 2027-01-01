@@ -728,6 +728,8 @@ a:hover { text-decoration: underline; }
   user-select: none;
   transition: background 0.1s;
   border-radius: 4px;
+  content-visibility: auto;
+  contain-intrinsic-size: 0 48px;
 }
 .gd-row:hover { background: var(--md-surface-row-hover); }
 .gd-row.selected { background: var(--md-surface-selected-subtle); }
@@ -837,6 +839,8 @@ a:hover { text-decoration: underline; }
   user-select: none;
   transition: background 0.14s, box-shadow 0.14s, transform 0.12s;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: 210px 232px;
 }
 .gd-file-card:hover { background: var(--md-surface-container); }
 .gd-file-card.selected {

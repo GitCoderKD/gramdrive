@@ -7,6 +7,9 @@ import {
   Edit3,
   Info,
   Lock,
+  Maximize2,
+  PictureInPicture2,
+  Radio,
   RotateCw,
   Save,
   Share2,
@@ -35,6 +38,7 @@ export interface PreviewProgress {
 interface PreviewModalProps {
   file: DriveFile | null;
   blob: Blob | null;
+  streamUrl?: string | null;
   loading: boolean;
   progress: PreviewProgress | null;
   loadError: string | null;
@@ -63,6 +67,7 @@ function effectiveMime(file: DriveFile): string {
 export const PreviewModal: React.FC<PreviewModalProps> = ({
   file,
   blob,
+  streamUrl = null,
   loading,
   progress,
   loadError,
@@ -87,6 +92,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const [rotation, setRotation] = useState(0);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [buffering, setBuffering] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -97,6 +103,12 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     setTextContent(null);
     setVideoError(null);
     setPlaybackRate(1);
+    setBuffering(false);
+
+    if (streamUrl) {
+      setObjectUrl(null);
+      return;
+    }
 
     if (!blob || !file) {
       setObjectUrl(null);
@@ -119,24 +131,36 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [blob, file?.id]);
+  }, [blob, streamUrl, file?.id]);
+
+  const mediaSrc = streamUrl || objectUrl;
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = playbackRate;
     if (audioRef.current) audioRef.current.playbackRate = playbackRate;
-  }, [playbackRate, objectUrl]);
+  }, [playbackRate, mediaSrc]);
 
   useEffect(() => {
     if (!file) return;
     const onKey = (e: KeyboardEvent) => {
       if (editing) return;
+      const key = e.key.toLowerCase();
       if (e.key === 'Escape') onClose();
       else if (e.key === 'ArrowLeft' && hasPrev) onPrev();
       else if (e.key === 'ArrowRight' && hasNext) onNext();
-      else if (e.key === ' ' && videoRef.current && document.activeElement?.tagName !== 'BUTTON') {
+      else if ((e.key === ' ' || key === 'k') && videoRef.current && document.activeElement?.tagName !== 'BUTTON') {
         e.preventDefault();
         if (videoRef.current.paused) videoRef.current.play().catch(() => {});
         else videoRef.current.pause();
+      } else if (key === 'j' && videoRef.current) {
+        videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 10);
+      } else if (key === 'l' && videoRef.current) {
+        videoRef.current.currentTime = Math.min(videoRef.current.duration || Infinity, videoRef.current.currentTime + 10);
+      } else if (key === 'm' && videoRef.current) {
+        videoRef.current.muted = !videoRef.current.muted;
+      } else if (key === 'f' && videoRef.current) {
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        else videoRef.current.requestFullscreen?.().catch(() => {});
       }
     };
     window.addEventListener('keydown', onKey);
@@ -179,13 +203,32 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
         </button>
         <FileTypeGlyph mimeType={mime} fileName={file.name} size={20} />
         <span className="gd-lightbox-title">{file.name}</span>
+        {streamUrl && (
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              fontSize: 11,
+              fontWeight: 600,
+              padding: '3px 8px',
+              borderRadius: 999,
+              background: 'rgba(129, 201, 149, 0.18)',
+              color: '#81c995',
+              flexShrink: 0,
+            }}
+            title="HTTP 206 Byte-Range Streaming directly from Telegram (zero whole-file RAM)"
+          >
+            <Radio size={11} /> STREAMING
+          </span>
+        )}
         {file.encrypted && (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#d0bcff' }}>
             <Lock size={13} /> Encrypted
           </span>
         )}
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 }}>
-          {(isVideo || isAudio) && objectUrl && !videoError && (
+          {(isVideo || isAudio) && mediaSrc && !videoError && (
             <select
               aria-label="Playback speed"
               value={playbackRate}
@@ -207,6 +250,34 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 </option>
               ))}
             </select>
+          )}
+          {isVideo && mediaSrc && !videoError && (
+            <>
+              <button
+                className="gd-icon-btn"
+                title="Picture-in-Picture"
+                onClick={() => {
+                  const v = videoRef.current;
+                  if (v && 'requestPictureInPicture' in v) {
+                    (v as HTMLVideoElement & { requestPictureInPicture: () => Promise<void> })
+                      .requestPictureInPicture()
+                      .catch(() => {});
+                  }
+                }}
+              >
+                <PictureInPicture2 size={18} />
+              </button>
+              <button
+                className="gd-icon-btn"
+                title="Fullscreen (F)"
+                onClick={() => {
+                  const v = videoRef.current;
+                  if (v) v.requestFullscreen?.().catch(() => {});
+                }}
+              >
+                <Maximize2 size={17} />
+              </button>
+            </>
           )}
           {isImage && (
             <>
@@ -324,7 +395,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               </button>
             </div>
           </div>
-        ) : !blob ? (
+        ) : !blob && !streamUrl ? (
           <div style={{ textAlign: 'center', background: '#282a2c', padding: 36, borderRadius: 24, maxWidth: 420 }}>
             <div style={{ display: 'inline-flex' }}>
               <FileTypeGlyph mimeType={mime} fileName={file.name} size={42} boxed />
@@ -351,7 +422,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               transition: 'transform 0.18s ease',
             }}
           />
-        ) : isVideo && objectUrl ? (
+        ) : isVideo && mediaSrc ? (
           videoError ? (
             <div style={{ textAlign: 'center', background: '#282a2c', padding: 36, borderRadius: 24, maxWidth: 480 }}>
               <AlertCircle size={40} color="#fdd663" style={{ marginBottom: 12 }} />
@@ -370,15 +441,18 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               </button>
             </div>
           ) : (
-            <div style={{ width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+            <div style={{ width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, position: 'relative' }}>
               <video
                 ref={videoRef}
-                key={objectUrl}
-                src={objectUrl}
+                key={mediaSrc}
+                src={mediaSrc}
                 controls
                 playsInline
                 autoPlay
-                preload="auto"
+                preload="metadata"
+                onWaiting={() => setBuffering(true)}
+                onPlaying={() => setBuffering(false)}
+                onCanPlay={() => setBuffering(false)}
                 onError={() => {
                   const errCode = videoRef.current?.error?.code;
                   setVideoError(
@@ -389,24 +463,30 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 }}
                 style={{ maxWidth: '94%', maxHeight: '78vh', borderRadius: 14, background: '#000', boxShadow: '0 8px 32px rgba(0,0,0,0.5)' }}
               >
-                <source src={objectUrl} type={mime} />
+                <source src={mediaSrc} type={mime} />
                 Your browser does not support HTML5 video playback.
               </video>
-              {isMkvOrLegacy && (
-                <div style={{ fontSize: 12, color: '#9aa0a6' }}>
-                  Playing <code>.{ext}</code> container — if there is no audio or video, download it for VLC.
-                </div>
-              )}
+              <div style={{ fontSize: 12, color: '#9aa0a6', textAlign: 'center' }}>
+                {buffering
+                  ? 'Buffering next chunk from Telegram…'
+                  : streamUrl
+                    ? `Streaming directly via HTTP 206 (${formatBytes(file.sizeBytes)}${file.parts.length > 1 ? ` · ${file.parts.length} parts` : ''}) · Space/K play · J/L ±10s · F fullscreen`
+                    : isMkvOrLegacy
+                      ? `Playing .${ext} container — if there is no audio or video, download it for VLC.`
+                      : 'Space/K play · J/L ±10s · F fullscreen · M mute'}
+              </div>
             </div>
           )
-        ) : isAudio && objectUrl ? (
+        ) : isAudio && mediaSrc ? (
           <div style={{ background: '#282a2c', padding: 36, borderRadius: 28, width: 'min(440px, 100%)', textAlign: 'center' }}>
             <div style={{ display: 'inline-flex', marginBottom: 18 }}>
               <FileTypeGlyph mimeType={mime} fileName={file.name} size={44} boxed />
             </div>
             <h3 style={{ margin: '0 0 6px', fontSize: 18 }}>{file.name}</h3>
-            <p style={{ margin: '0 0 22px', fontSize: 13, color: '#9aa0a6' }}>{formatBytes(file.sizeBytes)}</p>
-            <audio ref={audioRef} src={objectUrl} controls autoPlay preload="auto" style={{ width: '100%' }} />
+            <p style={{ margin: '0 0 22px', fontSize: 13, color: '#9aa0a6' }}>
+              {formatBytes(file.sizeBytes)}{streamUrl ? ' · Streaming' : ''}
+            </p>
+            <audio ref={audioRef} src={mediaSrc} controls autoPlay preload="metadata" style={{ width: '100%' }} />
           </div>
         ) : isPdf && objectUrl ? (
           <iframe

@@ -418,9 +418,10 @@ class TdLibEngine(
         )
     }
 
-    suspend fun downloadFile(file: DriveFile): File? {
+    suspend fun downloadFile(file: DriveFile, priority: Int = 32): File? {
         val tgFileId = file.telegramFileId ?: return file.localPath?.let { File(it) }?.takeIf { it.exists() }
-        val result = send<TdApi.File>(TdApi.DownloadFile(tgFileId, 16, 0, 0, true))
+        // Priority 32 = max TDLib streaming priority for instant media playback
+        val result = send<TdApi.File>(TdApi.DownloadFile(tgFileId, priority, 0, 0, true))
         val path = result.local.path
         if (path.isBlank()) return null
         val src = File(path)
@@ -431,6 +432,14 @@ class TdLibEngine(
             out
         } else {
             src
+        }
+    }
+
+    /** Triggers TDLib background prefetch of the first 2 MiB of a video for instant playback. */
+    suspend fun prefetchFileHead(file: DriveFile) {
+        val tgFileId = file.telegramFileId ?: return
+        runCatching {
+            send<TdApi.File>(TdApi.DownloadFile(tgFileId, 16, 0, 2 * 1024 * 1024, false))
         }
     }
 

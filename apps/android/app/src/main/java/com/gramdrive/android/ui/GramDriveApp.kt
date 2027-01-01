@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -644,7 +645,12 @@ fun GramDriveApp(
                     }
                 }
 
-                // Content Area
+                // Content Area (with Material 3 Pull-to-Refresh)
+                if (syncing) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp).height(3.dp).clip(CircleShape),
+                    )
+                }
                 if (section == DriveSection.STORAGE) {
                     StorageAnalyticsContent(
                         files = files,
@@ -664,7 +670,13 @@ fun GramDriveApp(
                             toast("Local cache cleared")
                         },
                     )
-                } else if (visibleFolders.isEmpty() && visibleFiles.isEmpty()) {
+                } else {
+                    PullToRefreshBox(
+                        isRefreshing = syncing,
+                        onRefresh = { syncFromTelegram() },
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                    if (visibleFolders.isEmpty() && visibleFiles.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             GramDriveLogo(size = 56.dp)
@@ -796,6 +808,7 @@ fun GramDriveApp(
                                 modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { previewFile = file },
                             )
                         }
+                    }
                     }
                 }
             }

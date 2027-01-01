@@ -80,6 +80,11 @@ import {
   updateTelegramManifest,
   uploadFileToTelegram,
 } from './lib/telegramClient';
+import {
+  ensureServiceWorkerReady,
+  registerTelegramStream,
+  unregisterTelegramStream,
+} from './lib/streamEngine';
 import { FileTypeGlyph, FolderGlyph, GramDriveLogo } from './components/FileIcons';
 import { DetailsPanel } from './components/DetailsPanel';
 import { PreviewModal, type PreviewProgress } from './components/PreviewModal';
@@ -203,11 +208,14 @@ export default function App() {
   // Preview Lightbox
   const [previewFile, setPreviewFile] = useState<DriveFile | null>(null);
   const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
+  const [previewStreamUrl, setPreviewStreamUrl] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewProgress, setPreviewProgress] = useState<PreviewProgress | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [mobileNewSheetOpen, setMobileNewSheetOpen] = useState(false);
+  const [clipboard, setClipboard] = useState<{ mode: 'cut' | 'copy'; fileIds: string[]; folderIds: string[] } | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
+  const activeStreamIdRef = useRef<string | null>(null);
 
   const isTouchLayout = () =>
     typeof window !== 'undefined' &&
@@ -773,6 +781,8 @@ export default function App() {
   const openFilePreview = useCallback(
     async (file: DriveFile) => {
       previewAbortRef.current?.abort();
+      unregisterTelegramStream(activeStreamIdRef.current);
+      activeStreamIdRef.current = null;
       const controller = new AbortController();
       previewAbortRef.current = controller;
 
@@ -782,8 +792,50 @@ export default function App() {
 
       setPreviewFile(updated);
       setPreviewBlob(null);
+      setPreviewStreamUrl(null);
       setPreviewError(null);
       setPreviewProgress(null);
+
+      // 1. Check local IndexedDB cache first (0 ms playback!)
+      const cached = await db.blobs.get(updated.id);
+      if (cached) {
+        setPreviewLoading(true);
+        try {
+          const blob = await loadFileBlob(updated);
+          if (!controller.signal.aborted) setPreviewBlob(blob);
+        } catch (e) {
+          if (!controller.signal.aborted) setPreviewError(e instanceof Error ? e.message : String(e));
+        } finally {
+          if (!controller.signal.aborted) setPreviewLoading(false);
+        }
+        return;
+      }
+
+      // 2. For Telegram video & audio: stream via Service Worker HTTP 206 (ZERO whole-file RAM!)
+      const ext = updated.name.split('.').pop()?.toLowerCase() ?? '';
+      const isStreamableMedia =
+        classifyFile(updated.mimeType, updated.name) === 'video' ||
+        classifyFile(updated.mimeType, updated.name) === 'audio' ||
+        ['mp4', 'm4v', 'mkv', 'webm', 'mov', 'avi', 'ogv', 'mp3', 'm4a', 'flac', 'wav', 'ogg', 'opus'].includes(ext);
+
+      if (
+        mode === 'telegram' &&
+        activeChannel &&
+        isStreamableMedia &&
+        updated.parts.some((p) => p.telegramMessageId) &&
+        (!updated.encrypted || Boolean(encryptionKey))
+      ) {
+        const swReady = await ensureServiceWorkerReady();
+        if (swReady && !controller.signal.aborted) {
+          const { streamId, streamUrl } = registerTelegramStream(updated, activeChannel, encryptionKey);
+          activeStreamIdRef.current = streamId;
+          setPreviewStreamUrl(streamUrl);
+          setPreviewLoading(false);
+          return;
+        }
+      }
+
+      // 3. Fallback for images, PDFs, text, or browsers without active SW controller
       setPreviewLoading(true);
       try {
         const blob = await loadFileBlob(updated, {
@@ -806,7 +858,7 @@ export default function App() {
         }
       }
     },
-    [loadFileBlob, pushToast],
+    [mode, activeChannel, encryptionKey, loadFileBlob, pushToast],
   );
 
   const handleSaveText = useCallback(
@@ -833,6 +885,28 @@ export default function App() {
 
   const handleDownload = useCallback(
     async (file: DriveFile) => {
+      // Zero-RAM streaming download directly to disk for large Telegram files (> 20 MB)!
+      if (
+        mode === 'telegram' &&
+        activeChannel &&
+        file.sizeBytes > 20 * 1024 * 1024 &&
+        file.parts.some((p) => p.telegramMessageId) &&
+        !(await db.blobs.get(file.id))
+      ) {
+        const swReady = await ensureServiceWorkerReady();
+        if (swReady) {
+          const { downloadUrl } = registerTelegramStream(file, activeChannel, encryptionKey);
+          const a = document.createElement('a');
+          a.href = downloadUrl;
+          a.download = file.name;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          pushToast(`Streaming download started: “${file.name}”`);
+          return;
+        }
+      }
+
       const txId = generateId();
       setTransfersOpen(true);
       setTransfersMinimized(false);
@@ -903,7 +977,7 @@ export default function App() {
         pushToast(`Download failed: ${msg}`);
       }
     },
-    [loadFileBlob, pushToast],
+    [mode, activeChannel, encryptionKey, loadFileBlob, pushToast],
   );
 
   const renameItem = useCallback(
@@ -1254,6 +1328,40 @@ export default function App() {
         } else {
           trashItems(Array.from(selectedFileIds), Array.from(selectedFolderIds));
         }
+      } else if (e.key === 'F2' && totalSelected === 1) {
+        e.preventDefault();
+        if (primarySelectedFile) {
+          setModal({ type: 'rename', kind: 'file', id: primarySelectedFile.id, name: primarySelectedFile.name });
+        } else if (primarySelectedFolder) {
+          setModal({ type: 'rename', kind: 'folder', id: primarySelectedFolder.id, name: primarySelectedFolder.name });
+        }
+      } else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey && totalSelected === 1) {
+        if (primarySelectedFile) toggleStar('file', primarySelectedFile.id);
+        else if (primarySelectedFolder) toggleStar('folder', primarySelectedFolder.id);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x' && totalSelected > 0) {
+        e.preventDefault();
+        setClipboard({
+          mode: 'cut',
+          fileIds: Array.from(selectedFileIds),
+          folderIds: Array.from(selectedFolderIds),
+        });
+        pushToast(`Cut ${totalSelected} item(s) — navigate & press Ctrl+V to move`);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selectedFileIds.size === 1) {
+        e.preventDefault();
+        setClipboard({ mode: 'copy', fileIds: Array.from(selectedFileIds), folderIds: [] });
+        pushToast('Copied file — press Ctrl+V to duplicate');
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboard) {
+        e.preventDefault();
+        const targetFolder = section === 'my-drive' ? currentFolderId : null;
+        if (clipboard.mode === 'cut') {
+          moveItems(clipboard.fileIds, clipboard.folderIds, targetFolder);
+          setClipboard(null);
+        } else if (clipboard.fileIds.length) {
+          for (const fid of clipboard.fileIds) {
+            const f = files.find((x) => x.id === fid);
+            if (f) makeCopy(f);
+          }
+        }
       } else if (e.key === 'Enter' && totalSelected === 1) {
         if (primarySelectedFile) openFilePreview(primarySelectedFile);
         else if (primarySelectedFolder) {
@@ -1276,6 +1384,13 @@ export default function App() {
     selectedFolderIds,
     primarySelectedFile,
     primarySelectedFolder,
+    clipboard,
+    currentFolderId,
+    files,
+    toggleStar,
+    moveItems,
+    makeCopy,
+    pushToast,
     clearSelection,
     deleteForever,
     trashItems,
@@ -2926,6 +3041,7 @@ export default function App() {
       <PreviewModal
         file={previewFile}
         blob={previewBlob}
+        streamUrl={previewStreamUrl}
         loading={previewLoading}
         progress={previewProgress}
         loadError={previewError}
@@ -2939,17 +3055,23 @@ export default function App() {
         }
         onCancelLoad={() => {
           previewAbortRef.current?.abort();
+          unregisterTelegramStream(activeStreamIdRef.current);
+          activeStreamIdRef.current = null;
           setPreviewLoading(false);
           setPreviewFile(null);
           setPreviewBlob(null);
+          setPreviewStreamUrl(null);
           setPreviewProgress(null);
           setPreviewError(null);
         }}
         onRetryLoad={(f) => openFilePreview(f)}
         onClose={() => {
           previewAbortRef.current?.abort();
+          unregisterTelegramStream(activeStreamIdRef.current);
+          activeStreamIdRef.current = null;
           setPreviewFile(null);
           setPreviewBlob(null);
+          setPreviewStreamUrl(null);
           setPreviewProgress(null);
           setPreviewError(null);
         }}
